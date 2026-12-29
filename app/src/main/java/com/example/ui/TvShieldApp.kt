@@ -42,6 +42,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import com.example.BuildConfig
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.ServerSortMode
@@ -199,7 +200,7 @@ fun TvShieldApp(
                     )
                     Spacer(modifier = Modifier.width(12.dp))
                     Text(
-                        text = "v1.1.0 · OpenVPN 3 · arm64-v8a",
+                        text = "v${BuildConfig.VERSION_NAME} · OpenVPN 3 · arm64-v8a",
                         style = MaterialTheme.typography.labelSmall,
                         color = TextMuted,
                         maxLines = 1,

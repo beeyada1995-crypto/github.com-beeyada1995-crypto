@@ -25,10 +25,12 @@ import com.example.data.VpnServer
 import com.example.ui.TvShieldApp
 import com.example.ui.VpnViewModel
 import com.example.ui.theme.TvShieldTheme
+import com.example.vpn.VpnRuntimeState
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        VpnRuntimeState.initCrashPersistence(applicationContext)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),

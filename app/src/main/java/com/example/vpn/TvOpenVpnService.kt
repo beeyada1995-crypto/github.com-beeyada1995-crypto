@@ -12,6 +12,7 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
+import android.content.SharedPreferences
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -55,11 +56,63 @@ data class VpnRuntimeSnapshot(
 /**
  * Process-wide reactive runtime state exposed to the Android TV Compose UI.
  * Keeps log buffer bounded to 60 lines to stay ultra-light on 2GB RAM TV boxes.
+ * Persists the most recent crash report so diagnostics survive unexpected exits.
  */
 object VpnRuntimeState {
+    private const val PREFS_NAME = "tvshield_runtime_prefs"
+    private const val KEY_LAST_CRASH = "last_crash_report"
+
     private val _state = MutableStateFlow(VpnRuntimeSnapshot())
     val state: StateFlow<VpnRuntimeSnapshot> = _state.asStateFlow()
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+
+    @Volatile
+    private var prefs: SharedPreferences? = null
+
+    @Volatile
+    private var crashHandlerInstalled = false
+
+    fun initCrashPersistence(context: Context) {
+        val appPrefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs = appPrefs
+
+        val savedCrash = appPrefs.getString(KEY_LAST_CRASH, null)
+        if (!savedCrash.isNullOrBlank()) {
+            appPrefs.edit().remove(KEY_LAST_CRASH).apply()
+            val lines = savedCrash.lines().filter { it.isNotBlank() }.take(12)
+            _state.update { current ->
+                current.copy(
+                    status = VpnConnectionStatus.ERROR,
+                    errorMessage = lines.firstOrNull()?.take(120) ?: "Previous crash detected",
+                    logs = (current.logs + listOf("--- Last crash report ---") + lines).takeLast(60),
+                )
+            }
+        }
+
+        if (!crashHandlerInstalled) {
+            crashHandlerInstalled = true
+            val previous = Thread.getDefaultUncaughtExceptionHandler()
+            Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+                recordCrash(thread.name, throwable)
+                previous?.uncaughtException(thread, throwable)
+            }
+        }
+    }
+
+    fun recordCrash(threadName: String, throwable: Throwable) {
+        runCatching {
+            val report = buildString {
+                append("${throwable::class.simpleName}: ${throwable.message ?: "no message"} (thread=$threadName)\n")
+                throwable.stackTrace.take(8).forEach { frame ->
+                    append("  at $frame\n")
+                }
+                throwable.cause?.let { cause ->
+                    append("Caused by: ${cause::class.simpleName}: ${cause.message}\n")
+                }
+            }
+            prefs?.edit()?.putString(KEY_LAST_CRASH, report)?.commit()
+        }
+    }
 
     fun appendLog(message: String) {
         val line = "[${timeFmt.format(Date())}] $message"
@@ -117,6 +170,7 @@ class TvOpenVpnService : VpnService() {
     private var activeSession: OpenVpn3Session? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        VpnRuntimeState.initCrashPersistence(applicationContext)
         ensureNotificationChannel()
 
         when (intent?.action) {
@@ -130,7 +184,20 @@ class TvOpenVpnService : VpnService() {
                 val countryShort = intent.getStringExtra(EXTRA_COUNTRY_SHORT).orEmpty()
                 val ovpnBase64 = intent.getStringExtra(EXTRA_OVPN_BASE64).orEmpty()
 
-                startForegroundCompat(buildNotification(getString(R.string.notification_title_connecting), serverName))
+                val fgOk = startForegroundCompat(
+                    buildNotification(getString(R.string.notification_title_connecting), serverName)
+                )
+                if (!fgOk) {
+                    VpnRuntimeState.setStatus(
+                        status = VpnConnectionStatus.ERROR,
+                        serverId = serverId,
+                        serverName = serverName,
+                        countryShort = countryShort,
+                        errorMessage = "Could not start foreground VPN service",
+                    )
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
                 connectTunnel(serverId, serverName, countryShort, ovpnBase64)
             }
         }
@@ -178,54 +245,90 @@ class TvOpenVpnService : VpnService() {
         )
         VpnRuntimeState.appendLog("Starting OpenVPN 3 engine for $serverName (${parsed.protocol.name} ${parsed.remotePort})")
 
-        val session = OpenVpn3Session(
-            vpnService = this,
-            rawOvpnConfig = rawConfig,
-            serverLabel = "$countryShort · $serverName",
-            onLog = { VpnRuntimeState.appendLog(it) },
-            onStatusChange = { status, info ->
-                when (status) {
-                    VpnConnectionStatus.CONNECTED -> {
-                        VpnRuntimeState.setStatus(
-                            status = VpnConnectionStatus.CONNECTED,
-                            tunnelIp = info,
-                            errorMessage = null,
-                        )
-                        updateNotification(
-                            getString(R.string.notification_title_connected),
-                            "$countryShort · $serverName (${info.orEmpty()})",
-                        )
-                        startStatsPolling()
-                    }
-                    VpnConnectionStatus.ERROR -> {
-                        statsJob?.cancel()
-                        VpnRuntimeState.setStatus(
-                            status = VpnConnectionStatus.ERROR,
-                            errorMessage = info,
-                        )
-                        stopSelfCleanly()
-                    }
-                    VpnConnectionStatus.DISCONNECTED -> {
-                        statsJob?.cancel()
-                        VpnRuntimeState.setStatus(
-                            status = VpnConnectionStatus.DISCONNECTED,
-                            tunnelIp = null,
-                            errorMessage = null,
-                        )
-                        stopSelfCleanly()
-                    }
-                    else -> {
-                        VpnRuntimeState.setStatus(status = status)
-                        updateNotification(getString(R.string.notification_title_connecting), serverName)
-                    }
-                }
-            },
-        )
-        activeSession = session
         sessionJob = serviceScope.launch {
-            session.startBlocking()
-            if (activeSession === session) {
-                activeSession = null
+            val loadResult = OpenVpn3NativeLoader.load()
+            if (loadResult.isFailure) {
+                val err = loadResult.exceptionOrNull()
+                val msg = "Native OpenVPN library failed to load: ${err?.message ?: err?.javaClass?.simpleName}"
+                VpnRuntimeState.appendLog(msg)
+                VpnRuntimeState.setStatus(
+                    status = VpnConnectionStatus.ERROR,
+                    errorMessage = msg,
+                )
+                stopSelfCleanly()
+                return@launch
+            }
+
+            val session = try {
+                OpenVpn3Session(
+                    vpnService = this@TvOpenVpnService,
+                    rawOvpnConfig = rawConfig,
+                    serverLabel = "$countryShort · $serverName",
+                    onLog = { VpnRuntimeState.appendLog(it) },
+                    onStatusChange = { status, info ->
+                        when (status) {
+                            VpnConnectionStatus.CONNECTED -> {
+                                VpnRuntimeState.setStatus(
+                                    status = VpnConnectionStatus.CONNECTED,
+                                    tunnelIp = info,
+                                    errorMessage = null,
+                                )
+                                updateNotification(
+                                    getString(R.string.notification_title_connected),
+                                    "$countryShort · $serverName (${info.orEmpty()})",
+                                )
+                                startStatsPolling()
+                            }
+                            VpnConnectionStatus.ERROR -> {
+                                statsJob?.cancel()
+                                VpnRuntimeState.setStatus(
+                                    status = VpnConnectionStatus.ERROR,
+                                    errorMessage = info,
+                                )
+                                stopSelfCleanly()
+                            }
+                            VpnConnectionStatus.DISCONNECTED -> {
+                                statsJob?.cancel()
+                                VpnRuntimeState.setStatus(
+                                    status = VpnConnectionStatus.DISCONNECTED,
+                                    tunnelIp = null,
+                                    errorMessage = null,
+                                )
+                                stopSelfCleanly()
+                            }
+                            else -> {
+                                VpnRuntimeState.setStatus(status = status)
+                                updateNotification(getString(R.string.notification_title_connecting), serverName)
+                            }
+                        }
+                    },
+                )
+            } catch (t: Throwable) {
+                val msg = "Failed to initialize OpenVPN 3 session: ${t::class.simpleName}: ${t.message}"
+                VpnRuntimeState.appendLog(msg)
+                VpnRuntimeState.setStatus(
+                    status = VpnConnectionStatus.ERROR,
+                    errorMessage = msg,
+                )
+                stopSelfCleanly()
+                return@launch
+            }
+
+            activeSession = session
+            try {
+                session.startBlocking()
+            } catch (t: Throwable) {
+                val msg = "OpenVPN 3 crashed: ${t::class.simpleName}: ${t.message}"
+                VpnRuntimeState.appendLog(msg)
+                VpnRuntimeState.setStatus(
+                    status = VpnConnectionStatus.ERROR,
+                    errorMessage = msg,
+                )
+                stopSelfCleanly()
+            } finally {
+                if (activeSession === session) {
+                    activeSession = null
+                }
             }
         }
     }
@@ -264,8 +367,8 @@ class TvOpenVpnService : VpnService() {
     }
 
     private fun stopSelfCleanly() {
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        runCatching { stopSelf() }
     }
 
     override fun onRevoke() {
@@ -280,21 +383,29 @@ class TvOpenVpnService : VpnService() {
         super.onDestroy()
     }
 
-    private fun startForegroundCompat(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+    private fun startForegroundCompat(notification: Notification): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            true
+        } catch (t: Throwable) {
+            VpnRuntimeState.appendLog("startForeground failed: ${t::class.simpleName}: ${t.message}")
+            false
         }
     }
 
     private fun updateNotification(title: String, text: String) {
-        val manager = getSystemService(NotificationManager::class.java)
-        manager.notify(NOTIFICATION_ID, buildNotification(title, text))
+        runCatching {
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.notify(NOTIFICATION_ID, buildNotification(title, text))
+        }
     }
 
     private fun buildNotification(title: String, text: String): Notification {
@@ -315,7 +426,7 @@ class TvOpenVpnService : VpnService() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_stat_vpn)
             .setContentTitle(title)
             .setContentText(text)
             .setOngoing(true)
