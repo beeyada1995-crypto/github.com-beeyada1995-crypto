@@ -1,0 +1,6 @@
+{
+  "name": "TVShield VPN",
+  "description": "Standalone OpenVPN client built for Android TV 14 (arm64-v8a) with VPNGate server discovery, latency sorting, and D-pad navigation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
