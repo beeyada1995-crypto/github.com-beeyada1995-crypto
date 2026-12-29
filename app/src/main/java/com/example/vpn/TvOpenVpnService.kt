@@ -278,7 +278,7 @@ class TvOpenVpnService : VpnService() {
     private fun connectQueue(queue: List<VpnConnectCandidate>) {
         val myAttemptId = attemptSeq.incrementAndGet()
         statsJob?.cancel()
-        activeSession?.requestStop()
+        val sessionToStop = activeSession
         orchestratorJob?.cancel()
 
         val first = queue.firstOrNull() ?: run {
@@ -295,6 +295,7 @@ class TvOpenVpnService : VpnService() {
         )
 
         orchestratorJob = serviceScope.launch {
+            sessionToStop?.requestStop()
             sessionMutex.withLock {
                 if (myAttemptId != attemptSeq.get()) return@withLock
 
@@ -548,10 +549,10 @@ class TvOpenVpnService : VpnService() {
         VpnRuntimeState.appendLog("Disconnecting OpenVPN 3 tunnel…")
         statsJob?.cancel()
         val oldSession = activeSession
-        oldSession?.requestStop()
         orchestratorJob?.cancel()
         orchestratorJob = null
         serviceScope.launch {
+            oldSession?.requestStop()
             sessionMutex.withLock {
                 awaitActiveSessionExit()
             }
@@ -577,7 +578,13 @@ class TvOpenVpnService : VpnService() {
 
     override fun onDestroy() {
         attemptSeq.incrementAndGet()
-        activeSession?.requestStop()
+        val oldSession = activeSession
+        if (oldSession != null) {
+            Thread({ oldSession.requestStop() }, "ovpn3-destroy-stop").apply {
+                isDaemon = true
+                start()
+            }
+        }
         statsJob?.cancel()
         orchestratorJob?.cancel()
         serviceScope.cancel()

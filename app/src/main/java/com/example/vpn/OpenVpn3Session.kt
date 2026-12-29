@@ -60,16 +60,13 @@ class OpenVpn3Session(
     private val onStatusChange: (VpnConnectionStatus, String?) -> Unit,
 ) : ClientAPI_OpenVPNClient() {
 
-    private val fdLock = Any()
     private val nativeLock = Any()
     private var activeBuilder: VpnService.Builder? = null
-    private var establishedFd: Int = -1
     private var currentTunnelIp: String? = null
     private var dnsAddedCount = 0
     private val isStopped = AtomicBoolean(false)
     private val errorReported = AtomicBoolean(false)
     private val sessionActive = AtomicBoolean(false)
-    private val isDeleted = AtomicBoolean(false)
 
     fun startBlocking() {
         sessionActive.set(true)
@@ -90,7 +87,7 @@ class OpenVpn3Session(
                 googleDnsFallback = true
                 connTimeout = 10
                 compressionMode = "asym"
-                guiVersion = "TVShieldVPN_1.1.2"
+                guiVersion = "TVShieldVPN_1.1.3"
                 info = true
             }
 
@@ -134,29 +131,32 @@ class OpenVpn3Session(
             }
         } finally {
             sessionActive.set(false)
-            closeHeldFd()
-            synchronized(nativeLock) {
-                if (isDeleted.compareAndSet(false, true)) {
-                    runCatching { delete() }
-                }
-            }
+            activeBuilder = null
         }
     }
 
     fun requestStop() {
         if (isStopped.compareAndSet(false, true)) {
             synchronized(nativeLock) {
-                if (sessionActive.get() && !isDeleted.get()) {
+                if (sessionActive.get()) {
                     runCatching { stop() }
                 }
             }
         }
     }
 
+    private fun requestStopAsync() {
+        if (isStopped.get()) return
+        Thread({ requestStop() }, "ovpn3-stop").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
     fun readTrafficBytes(): Pair<Long, Long> {
-        if (!sessionActive.get() || isStopped.get() || isDeleted.get()) return 0L to 0L
+        if (!sessionActive.get() || isStopped.get()) return 0L to 0L
         return synchronized(nativeLock) {
-            if (!sessionActive.get() || isDeleted.get()) {
+            if (!sessionActive.get()) {
                 0L to 0L
             } else {
                 try {
@@ -359,25 +359,11 @@ class OpenVpn3Session(
                 return -1
             }
             val fd = pfd.detachFd()
-            synchronized(fdLock) {
-                establishedFd = fd
-            }
             safeLog("TUN established (fd=$fd, ip=${currentTunnelIp ?: "assigned"})")
             fd
         } catch (t: Throwable) {
             safeLog("tun_builder_establish error: ${t.message}")
             -1
-        }
-    }
-
-    override fun tun_builder_persist(): Boolean = true
-
-    override fun tun_builder_teardown(disconnect: Boolean) {
-        try {
-            closeHeldFd()
-            activeBuilder = null
-        } catch (t: Throwable) {
-            safeLog("tun_builder_teardown error: ${t.message}")
         }
     }
 
@@ -394,16 +380,16 @@ class OpenVpn3Session(
                 event.fatal || (event.error && name !in NON_FATAL_ERROR_EVENTS) || name == "AUTH_FAILED" -> {
                     val msg = info.ifBlank { name.ifBlank { "OpenVPN error" } }
                     reportError(msg)
-                    requestStop()
+                    requestStopAsync()
                 }
                 name == "CONNECTION_TIMEOUT" || name == "NETWORK_EOF_ERROR" -> {
                     val msg = info.ifBlank { name }
                     reportError(msg)
-                    requestStop()
+                    requestStopAsync()
                 }
                 name == "CONNECTED" -> {
                     val vpnIp = synchronized(nativeLock) {
-                        if (isDeleted.get()) null
+                        if (!sessionActive.get()) null
                         else runCatching { connection_info().vpnIp4 }
                             .getOrNull()
                             ?.takeIf { it.isNotBlank() }
@@ -443,17 +429,6 @@ class OpenVpn3Session(
 
     private fun safeLog(message: String) {
         runCatching { onLog(message) }
-    }
-
-    private fun closeHeldFd() {
-        val fd = synchronized(fdLock) {
-            val current = establishedFd
-            establishedFd = -1
-            current
-        }
-        if (fd >= 0) {
-            runCatching { ParcelFileDescriptor.adoptFd(fd).close() }
-        }
     }
 
     /**
