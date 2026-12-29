@@ -122,8 +122,8 @@ class OpenVpnProtocolSession(
             sendTlsAppData(activeTransport, sslEngine, km2Bytes)
             onLog("Sent KeyMethod2 (${km2Bytes.size} B), awaiting server reply…")
 
-            val serverKm2 = readTlsAppData(activeTransport, sslEngine, timeoutMs = 15_000)
-                ?: error("Timed out waiting for server KeyMethod2 response")
+            val serverKm2 = readTlsAppData(activeTransport, sslEngine, timeoutMs = 15_000, label = "KeyMethod2")
+                ?: error("Timed out waiting for server KeyMethod2 response (rxQueue=${rxPacketQueue.keys}, expId=$expectedRxMsgId, buf=${tlsRxNetBuf.remaining()}B)")
             val (serverRandom1, serverRandom2, serverOptions) = parseServerKeyMethod2(serverKm2)
             onLog("KeyMethod2 exchanged (${serverOptions.take(72)})")
 
@@ -134,7 +134,7 @@ class OpenVpnProtocolSession(
             val pushDeadline = System.currentTimeMillis() + 15_000
             var pushAttempt = 1
             while (running.get() && System.currentTimeMillis() < pushDeadline && pushConfig == null) {
-                val msg = readTlsAppData(activeTransport, sslEngine, timeoutMs = 4_000)
+                val msg = readTlsAppData(activeTransport, sslEngine, timeoutMs = 4_000, label = "PUSH")
                 if (msg == null) {
                     if (pushAttempt < 3) {
                         pushAttempt++
@@ -404,11 +404,17 @@ class OpenVpnProtocolSession(
         }
     }
 
-    private fun readTlsAppData(transport: OpenVpnTransport, engine: SSLEngine, timeoutMs: Long): ByteArray? {
+    private fun readTlsAppData(
+        transport: OpenVpnTransport,
+        engine: SSLEngine,
+        timeoutMs: Long,
+        label: String = "TLS",
+    ): ByteArray? {
         val deadline = System.currentTimeMillis() + timeoutMs
         val appBuf = ByteBuffer.allocate(engine.session.applicationBufferSize.coerceAtLeast(16_384) * 2)
         val emptyBuf = ByteBuffer.allocate(0)
         val netOutBuf = ByteBuffer.allocate(engine.session.packetBufferSize.coerceAtLeast(16_384))
+        var rxPackets = 0
 
         while (running.get() && System.currentTimeMillis() < deadline) {
             // Drain any already-buffered TLS records BEFORE waiting on the socket
@@ -445,9 +451,15 @@ class OpenVpnProtocolSession(
                 }
             }
 
-            val chunk = receiveNextControlPayload(transport, 2_000) ?: continue
+            val chunk = receiveNextControlPayload(transport, 2_000)
+            if (chunk == null) continue
+            rxPackets++
+            if (rxPackets <= 3) {
+                onLog("RX[$label] ${chunk.size}B (exp=$expectedRxMsgId, queue=${rxPacketQueue.keys})")
+            }
             tlsRxNetBuf = appendToBuffer(tlsRxNetBuf, chunk)
         }
+        onLog("RX[$label] timeout after $rxPackets chunk(s), buf=${tlsRxNetBuf.remaining()}B")
         return null
     }
 
@@ -507,7 +519,9 @@ class OpenVpnProtocolSession(
     private fun handleControlPacket(transport: OpenVpnTransport, pkt: ByteArray): ByteArray? {
         if (pkt.isEmpty()) return null
         val opcode = (pkt[0].toInt() and 0xFF) ushr 3
-        if (opcode == OpenVpnOpcodes.P_ACK_V1) return null
+        if (opcode == OpenVpnOpcodes.P_ACK_V1) {
+            return null
+        }
         if (opcode == OpenVpnOpcodes.P_CONTROL_HARD_RESET_SERVER_V2 ||
             opcode == OpenVpnOpcodes.P_CONTROL_HARD_RESET_SERVER_V1
         ) {
@@ -516,7 +530,10 @@ class OpenVpnProtocolSession(
             flushAcks(transport)
             return null
         }
-        if (opcode != OpenVpnOpcodes.P_CONTROL_V1) return null
+        if (opcode != OpenVpnOpcodes.P_CONTROL_V1) {
+            onLog("RX non-control opcode=$opcode len=${pkt.size}")
+            return null
+        }
 
         val parsed = parseControlPacket(pkt) ?: return null
         val msgId = parsed.msgId ?: return null
@@ -658,6 +675,14 @@ class OpenVpnProtocolSession(
         writeNullTermString(out, options)
         writeNullTermString(out, username)
         writeNullTermString(out, password)
+        val peerInfo = buildString {
+            append("IV_VER=2.5.10\n")
+            append("IV_PLAT=android\n")
+            append("IV_PROTO=2\n")
+            append("IV_CIPHERS=${profile.dataCiphers.joinToString(":")}\n")
+            append("IV_GUI_VER=TVShieldVPN_1.0.3\n")
+        }
+        writeNullTermString(out, peerInfo)
         return out.toByteArray()
     }
 
