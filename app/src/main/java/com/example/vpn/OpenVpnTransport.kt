@@ -1,6 +1,7 @@
 package com.example.vpn
 
 import android.net.VpnService
+import android.os.ParcelFileDescriptor
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.net.DatagramPacket
@@ -12,12 +13,17 @@ import java.net.Socket
 /**
  * Low-level TCP/UDP OpenVPN packet transport protected via VpnService.protect()
  * so encapsulated tunnel packets bypass the TUN interface and never loop.
+ *
+ * Explicitly binds sockets to an ephemeral local port BEFORE calling protect()
+ * so Android 14 / OEM kernels (Xiaomi HyperOS, Rockchip RK3518, etc.) always
+ * have a valid underlying file descriptor when applying fwmark protection.
  */
 class OpenVpnTransport(
     private val vpnService: VpnService,
     private val host: String,
     private val port: Int,
     private val protocol: VpnProtocol,
+    private val onLog: (String) -> Unit = {},
 ) {
     private var tcpSocket: Socket? = null
     private var tcpIn: DataInputStream? = null
@@ -28,9 +34,34 @@ class OpenVpnTransport(
     fun connect(timeoutMs: Int = 10_000) {
         val addr = InetAddress.getByName(host)
         remoteAddr = addr
+
         if (protocol == VpnProtocol.TCP) {
             val socket = Socket()
-            check(vpnService.protect(socket)) { "Failed to protect OpenVPN TCP socket" }
+            socket.reuseAddress = true
+            // Allocate the native socket FD before calling VpnService.protect()
+            socket.bind(InetSocketAddress(0))
+
+            if (!protectWithRetry {
+                    vpnService.protect(socket) || runCatching {
+                        val pfd = ParcelFileDescriptor.fromSocket(socket)
+                        val ok = vpnService.protect(pfd.fd)
+                        pfd.detachFd()
+                        ok
+                    }.getOrDefault(false)
+                }
+            ) {
+                val needsPrepare = VpnService.prepare(vpnService) != null
+                onLog("protect(TCP) failed (needsVpnConsent=$needsPrepare)")
+                runCatching { socket.close() }
+                error(
+                    if (needsPrepare) {
+                        "VPN permission required. Tap Connect again to allow VPN access."
+                    } else {
+                        "Android refused to protect TCP socket. Disable any other active VPN and retry."
+                    }
+                )
+            }
+
             socket.tcpNoDelay = true
             socket.soTimeout = timeoutMs
             socket.connect(InetSocketAddress(addr, port), timeoutMs)
@@ -38,12 +69,50 @@ class OpenVpnTransport(
             tcpIn = DataInputStream(socket.getInputStream())
             tcpOut = DataOutputStream(socket.getOutputStream())
         } else {
-            val socket = DatagramSocket()
-            check(vpnService.protect(socket)) { "Failed to protect OpenVPN UDP socket" }
+            val socket = DatagramSocket(null).apply {
+                reuseAddress = true
+                bind(InetSocketAddress(0))
+            }
+
+            if (!protectWithRetry {
+                    vpnService.protect(socket) || runCatching {
+                        val pfd = ParcelFileDescriptor.fromDatagramSocket(socket)
+                        val ok = vpnService.protect(pfd.fd)
+                        pfd.detachFd()
+                        ok
+                    }.getOrDefault(false)
+                }
+            ) {
+                val needsPrepare = VpnService.prepare(vpnService) != null
+                onLog("protect(UDP) failed (needsVpnConsent=$needsPrepare)")
+                runCatching { socket.close() }
+                error(
+                    if (needsPrepare) {
+                        "VPN permission required. Tap Connect again to allow VPN access."
+                    } else {
+                        "Android refused to protect UDP socket. Disable any other active VPN and retry."
+                    }
+                )
+            }
+
             socket.soTimeout = timeoutMs
             socket.connect(addr, port)
             udpSocket = socket
         }
+    }
+
+    private fun protectWithRetry(attempt: () -> Boolean): Boolean {
+        repeat(4) { idx ->
+            if (attempt()) return true
+            if (idx < 3) {
+                try {
+                    Thread.sleep(150L)
+                } catch (_: InterruptedException) {
+                    return false
+                }
+            }
+        }
+        return false
     }
 
     fun setReadTimeout(timeoutMs: Int) {

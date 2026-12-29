@@ -80,6 +80,7 @@ class OpenVpnProtocolSession(
                 host = profile.remoteHost,
                 port = profile.remotePort,
                 protocol = profile.protocol,
+                onLog = onLog,
             )
             transport = activeTransport
             activeTransport.connect(timeoutMs = 10_000)
@@ -94,6 +95,10 @@ class OpenVpnProtocolSession(
             val sslContext = OpenVpnTlsContext.create(profile)
             val sslEngine = sslContext.createSSLEngine(profile.remoteHost, profile.remotePort).apply {
                 useClientMode = true
+                val preferred = supportedProtocols.filter { it == "TLSv1.2" || it == "TLSv1.3" }
+                if (preferred.isNotEmpty()) {
+                    enabledProtocols = preferred.toTypedArray()
+                }
             }
             performTlsHandshake(activeTransport, sslEngine)
             onLog("TLS handshake complete (${sslEngine.session.cipherSuite})")
@@ -285,6 +290,7 @@ class OpenVpnProtocolSession(
                 ) {
                     val parsed = parseControlPacket(pkt) ?: continue
                     remoteSessionId = parsed.sessionId
+                    expectedRxMsgId = (parsed.msgId ?: 0) + 1
                     pendingAcks.add(parsed.msgId ?: 0)
                     flushAcks(transport)
                     return
@@ -300,7 +306,7 @@ class OpenVpnProtocolSession(
         val appBufSize = engine.session.applicationBufferSize
         val netBufSize = engine.session.packetBufferSize
         val emptyBuf = ByteBuffer.allocate(0)
-        val rxNetBuf = ByteBuffer.allocate(netBufSize * 2)
+        var rxNetBuf = ByteBuffer.allocate(netBufSize * 2)
         rxNetBuf.flip()
 
         val deadline = System.currentTimeMillis() + 18_000
@@ -334,9 +340,7 @@ class OpenVpnProtocolSession(
                     if (res.status == SSLEngineResult.Status.BUFFER_UNDERFLOW) {
                         val incoming = receiveNextControlPayload(transport, 3_000)
                             ?: continue
-                        rxNetBuf.compact()
-                        rxNetBuf.put(incoming)
-                        rxNetBuf.flip()
+                        rxNetBuf = appendToBuffer(rxNetBuf, incoming)
                     }
                 }
 
@@ -364,7 +368,7 @@ class OpenVpnProtocolSession(
     private fun readTlsAppData(transport: OpenVpnTransport, engine: SSLEngine, timeoutMs: Long): ByteArray? {
         val deadline = System.currentTimeMillis() + timeoutMs
         val appBuf = ByteBuffer.allocate(engine.session.applicationBufferSize * 2)
-        val netBuf = ByteBuffer.allocate(engine.session.packetBufferSize * 2)
+        var netBuf = ByteBuffer.allocate(engine.session.packetBufferSize * 2)
         netBuf.flip()
 
         while (running.get() && System.currentTimeMillis() < deadline) {
@@ -379,11 +383,24 @@ class OpenVpnProtocolSession(
                 }
             }
             val chunk = receiveNextControlPayload(transport, 2_000) ?: continue
-            netBuf.compact()
-            netBuf.put(chunk)
-            netBuf.flip()
+            netBuf = appendToBuffer(netBuf, chunk)
         }
         return null
+    }
+
+    private fun appendToBuffer(existing: ByteBuffer, incoming: ByteArray): ByteBuffer {
+        val needed = existing.remaining() + incoming.size
+        val target = if (needed > existing.capacity()) {
+            ByteBuffer.allocate(maxOf(needed, existing.capacity() * 2)).also {
+                it.put(existing)
+            }
+        } else {
+            existing.compact()
+            existing
+        }
+        target.put(incoming)
+        target.flip()
+        return target
     }
 
     private fun sendControlPayload(transport: OpenVpnTransport, payload: ByteArray) {

@@ -41,6 +41,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.ServerSortMode
@@ -89,33 +90,32 @@ fun TvShieldApp(
             )
             .windowInsetsPadding(WindowInsets.safeDrawing),
     ) {
-        Column(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 24.dp, vertical = 16.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
         ) {
-            TopTvActionBar(
-                isRefreshing = uiState.isLoadingServers,
-                isCheckingIp = uiState.publicIpInfo.isLoading,
-                logCount = uiState.vpnSnapshot.logs.size,
-                onRefreshServers = onRefreshServers,
-                onCheckIp = onCheckIp,
-                onOpenLogs = { onToggleLogs(true) },
-            )
+            val isWideTvLayout = maxWidth >= 700.dp
 
-            Spacer(modifier = Modifier.height(14.dp))
+            Column(modifier = Modifier.fillMaxSize()) {
+                TopTvActionBar(
+                    isCompact = !isWideTvLayout,
+                    isRefreshing = uiState.isLoadingServers,
+                    isCheckingIp = uiState.publicIpInfo.isLoading,
+                    logCount = uiState.vpnSnapshot.logs.size,
+                    onRefreshServers = onRefreshServers,
+                    onCheckIp = onCheckIp,
+                    onOpenLogs = { onToggleLogs(true) },
+                )
 
-            BoxWithConstraints(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-            ) {
-                val isWideTvLayout = maxWidth >= 700.dp
+                Spacer(modifier = Modifier.height(12.dp))
 
                 if (isWideTvLayout) {
                     // Canonical 2-pane Android TV 10-foot layout
                     Row(
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(18.dp),
                     ) {
                         HeroStatusPane(
@@ -145,10 +145,11 @@ fun TvShieldApp(
                         )
                     }
                 } else {
-                    // Stacked adaptive layout for narrow portrait preview / compact screens
+                    // Full-height scrollable layout for phones / compact screens
                     Column(
                         modifier = Modifier
-                            .fillMaxSize()
+                            .weight(1f)
+                            .fillMaxWidth()
                             .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
@@ -171,30 +172,40 @@ fun TvShieldApp(
                             onPingAll = onPingAll,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(520.dp),
+                                .height(560.dp),
                         )
                     }
                 }
-            }
 
-            Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(8.dp))
 
-            // Subtle TV Remote D-pad hint footer
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = stringResource(R.string.label_dpad_hint),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = TextMuted,
-                )
-                Text(
-                    text = "arm64-v8a · API 34",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = TextMuted,
-                )
+                // Single-line non-wrapping footer so it never squeezes main content
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = if (isWideTvLayout) {
+                            stringResource(R.string.label_dpad_hint)
+                        } else {
+                            "Scroll down for servers · Tap to connect"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextMuted,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Text(
+                        text = "arm64-v8a · API 34",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextMuted,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
             }
         }
     }
@@ -209,6 +220,7 @@ fun TvShieldApp(
 
 @Composable
 private fun TopTvActionBar(
+    isCompact: Boolean,
     isRefreshing: Boolean,
     isCheckingIp: Boolean,
     logCount: Int,
@@ -216,66 +228,125 @@ private fun TopTvActionBar(
     onCheckIp: () -> Unit,
     onOpenLogs: () -> Unit,
 ) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(CyanContainer)
-                    .border(1.dp, CyanPrimary.copy(alpha = 0.5f), RoundedCornerShape(12.dp)),
-                contentAlignment = Alignment.Center,
+    val logsLabel = if (logCount > 0) {
+        "${stringResource(R.string.action_logs)} ($logCount)"
+    } else {
+        stringResource(R.string.action_logs)
+    }
+
+    if (isCompact) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            BrandHeader()
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Shield,
-                    contentDescription = null,
-                    tint = CyanPrimary,
-                    modifier = Modifier.size(24.dp),
+                TopBarActionButton(
+                    label = stringResource(R.string.action_check_ip),
+                    icon = Icons.Rounded.Public,
+                    isLoading = isCheckingIp,
+                    contentDesc = stringResource(R.string.cd_check_ip),
+                    testTag = "check_ip_button",
+                    onClick = onCheckIp,
+                    fillWidth = true,
+                    modifier = Modifier.weight(1f),
                 )
-            }
-            Spacer(modifier = Modifier.width(12.dp))
-            Column {
-                Text(
-                    text = stringResource(R.string.app_name),
-                    style = MaterialTheme.typography.headlineMedium,
-                    color = TextPrimary,
+                TopBarActionButton(
+                    label = stringResource(R.string.action_refresh),
+                    icon = Icons.Rounded.Refresh,
+                    isLoading = isRefreshing,
+                    contentDesc = stringResource(R.string.cd_refresh_servers),
+                    testTag = "refresh_servers_button",
+                    onClick = onRefreshServers,
+                    fillWidth = true,
+                    modifier = Modifier.weight(1f),
                 )
-                Text(
-                    text = stringResource(R.string.app_tagline),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = TextSecondary,
+                TopBarActionButton(
+                    label = logsLabel,
+                    icon = Icons.Rounded.Terminal,
+                    isLoading = false,
+                    contentDesc = stringResource(R.string.cd_open_logs),
+                    testTag = "open_logs_button",
+                    onClick = onOpenLogs,
+                    fillWidth = true,
+                    modifier = Modifier.weight(1f),
                 )
             }
         }
+    } else {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            BrandHeader()
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                TopBarActionButton(
+                    label = stringResource(R.string.action_check_ip),
+                    icon = Icons.Rounded.Public,
+                    isLoading = isCheckingIp,
+                    contentDesc = stringResource(R.string.cd_check_ip),
+                    testTag = "check_ip_button",
+                    onClick = onCheckIp,
+                )
+                TopBarActionButton(
+                    label = stringResource(R.string.action_refresh),
+                    icon = Icons.Rounded.Refresh,
+                    isLoading = isRefreshing,
+                    contentDesc = stringResource(R.string.cd_refresh_servers),
+                    testTag = "refresh_servers_button",
+                    onClick = onRefreshServers,
+                )
+                TopBarActionButton(
+                    label = logsLabel,
+                    icon = Icons.Rounded.Terminal,
+                    isLoading = false,
+                    contentDesc = stringResource(R.string.cd_open_logs),
+                    testTag = "open_logs_button",
+                    onClick = onOpenLogs,
+                )
+            }
+        }
+    }
+}
 
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            TopBarActionButton(
-                label = stringResource(R.string.action_check_ip),
-                icon = Icons.Rounded.Public,
-                isLoading = isCheckingIp,
-                contentDesc = stringResource(R.string.cd_check_ip),
-                testTag = "check_ip_button",
-                onClick = onCheckIp,
+@Composable
+private fun BrandHeader() {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            modifier = Modifier
+                .size(42.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(CyanContainer)
+                .border(1.dp, CyanPrimary.copy(alpha = 0.5f), RoundedCornerShape(12.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Shield,
+                contentDescription = null,
+                tint = CyanPrimary,
+                modifier = Modifier.size(22.dp),
             )
-            TopBarActionButton(
-                label = stringResource(R.string.action_refresh),
-                icon = Icons.Rounded.Refresh,
-                isLoading = isRefreshing,
-                contentDesc = stringResource(R.string.cd_refresh_servers),
-                testTag = "refresh_servers_button",
-                onClick = onRefreshServers,
+        }
+        Spacer(modifier = Modifier.width(12.dp))
+        Column {
+            Text(
+                text = stringResource(R.string.app_name),
+                style = MaterialTheme.typography.headlineMedium,
+                color = TextPrimary,
+                maxLines = 1,
+                softWrap = false,
             )
-            TopBarActionButton(
-                label = if (logCount > 0) "${stringResource(R.string.action_logs)} ($logCount)" else stringResource(R.string.action_logs),
-                icon = Icons.Rounded.Terminal,
-                isLoading = false,
-                contentDesc = stringResource(R.string.cd_open_logs),
-                testTag = "open_logs_button",
-                onClick = onOpenLogs,
+            Text(
+                text = stringResource(R.string.app_tagline),
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSecondary,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
@@ -289,6 +360,8 @@ private fun TopBarActionButton(
     contentDesc: String,
     testTag: String,
     onClick: () -> Unit,
+    fillWidth: Boolean = false,
+    modifier: Modifier = Modifier,
 ) {
     TvFocusableSurface(
         onClick = onClick,
@@ -298,10 +371,13 @@ private fun TopBarActionButton(
         borderColor = SurfaceBorder,
         scaleOnFocus = 1.04f,
         testTag = testTag,
+        modifier = modifier,
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            modifier = (if (fillWidth) Modifier.fillMaxWidth() else Modifier)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
         ) {
             if (isLoading) {
                 CircularProgressIndicator(
@@ -317,12 +393,15 @@ private fun TopBarActionButton(
                     modifier = Modifier.size(18.dp),
                 )
             }
-            Spacer(modifier = Modifier.width(8.dp))
+            Spacer(modifier = Modifier.width(6.dp))
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelLarge,
                 color = TextPrimary,
                 fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
