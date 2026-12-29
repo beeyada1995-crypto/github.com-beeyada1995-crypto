@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.tvshieldvpn.rkxmqv"
     minSdk = 26
     targetSdk = 34
-    versionCode = 3
-    versionName = "1.0.3"
+    versionCode = 4
+    versionName = "1.1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -128,6 +128,7 @@ dependencies {
   // implementation(libs.logging.interceptor)
   // implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
+  implementation(libs.vpnprotocols.openvpn)
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)

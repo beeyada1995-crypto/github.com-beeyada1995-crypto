@@ -55,6 +55,11 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Standalone OpenVPN tunnel service for Android TV" />
         </service>
+
+        <!-- Remove library default background service; we run OpenVPN 3 directly inside TvOpenVpnService -->
+        <service
+            android:name="com.tim.openvpn.service.OpenVPNService"
+            tools:node="remove" />
     </application>
 
 </manifest>

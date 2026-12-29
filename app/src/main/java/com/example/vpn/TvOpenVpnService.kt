@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
+import java.util.Base64
 import java.util.Date
 import java.util.Locale
 
@@ -53,7 +54,7 @@ data class VpnRuntimeSnapshot(
 
 /**
  * Process-wide reactive runtime state exposed to the Android TV Compose UI.
- * Keeps log buffer bounded to 40 lines to stay ultra-light on 2GB RAM TV boxes.
+ * Keeps log buffer bounded to 60 lines to stay ultra-light on 2GB RAM TV boxes.
  */
 object VpnRuntimeState {
     private val _state = MutableStateFlow(VpnRuntimeSnapshot())
@@ -63,7 +64,7 @@ object VpnRuntimeState {
     fun appendLog(message: String) {
         val line = "[${timeFmt.format(Date())}] $message"
         _state.update { current ->
-            current.copy(logs = (current.logs + line).takeLast(40))
+            current.copy(logs = (current.logs + line).takeLast(60))
         }
     }
 
@@ -111,8 +112,9 @@ class TvOpenVpnService : VpnService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var sessionJob: Job? = null
-    private var timerJob: Job? = null
-    private var activeSession: OpenVpnProtocolSession? = null
+    private var statsJob: Job? = null
+    @Volatile
+    private var activeSession: OpenVpn3Session? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ensureNotificationChannel()
@@ -141,12 +143,18 @@ class TvOpenVpnService : VpnService() {
         countryShort: String,
         ovpnBase64: String,
     ) {
-        activeSession?.stop()
+        activeSession?.requestStop()
+        statsJob?.cancel()
         sessionJob?.cancel()
-        timerJob?.cancel()
 
-        val profile = OvpnParser.parseFromBase64(ovpnBase64)
-        if (profile == null) {
+        val rawConfig = try {
+            val cleaned = ovpnBase64.replace("\\s+".toRegex(), "")
+            String(Base64.getDecoder().decode(cleaned), Charsets.UTF_8)
+        } catch (_: Exception) {
+            null
+        }
+        val parsed = rawConfig?.let { OvpnParser.parse(it) }
+        if (rawConfig.isNullOrBlank() || parsed == null) {
             VpnRuntimeState.appendLog("Failed to parse .ovpn profile for $serverName")
             VpnRuntimeState.setStatus(
                 status = VpnConnectionStatus.ERROR,
@@ -164,15 +172,16 @@ class TvOpenVpnService : VpnService() {
             serverId = serverId,
             serverName = serverName,
             countryShort = countryShort,
-            protocol = "${profile.protocol.name} ${profile.remotePort} · ${profile.cipher}",
+            protocol = "${parsed.protocol.name} ${parsed.remotePort} · ${parsed.cipher}",
             tunnelIp = null,
             errorMessage = null,
         )
-        VpnRuntimeState.appendLog("Starting standalone OpenVPN engine for $serverName")
+        VpnRuntimeState.appendLog("Starting OpenVPN 3 engine for $serverName (${parsed.protocol.name} ${parsed.remotePort})")
 
-        val session = OpenVpnProtocolSession(
+        val session = OpenVpn3Session(
             vpnService = this,
-            profile = profile,
+            rawOvpnConfig = rawConfig,
+            serverLabel = "$countryShort · $serverName",
             onLog = { VpnRuntimeState.appendLog(it) },
             onStatusChange = { status, info ->
                 when (status) {
@@ -186,12 +195,22 @@ class TvOpenVpnService : VpnService() {
                             getString(R.string.notification_title_connected),
                             "$countryShort · $serverName (${info.orEmpty()})",
                         )
-                        startUptimeTimer()
+                        startStatsPolling()
                     }
                     VpnConnectionStatus.ERROR -> {
+                        statsJob?.cancel()
                         VpnRuntimeState.setStatus(
                             status = VpnConnectionStatus.ERROR,
                             errorMessage = info,
+                        )
+                        stopSelfCleanly()
+                    }
+                    VpnConnectionStatus.DISCONNECTED -> {
+                        statsJob?.cancel()
+                        VpnRuntimeState.setStatus(
+                            status = VpnConnectionStatus.DISCONNECTED,
+                            tunnelIp = null,
+                            errorMessage = null,
                         )
                         stopSelfCleanly()
                     }
@@ -201,32 +220,38 @@ class TvOpenVpnService : VpnService() {
                     }
                 }
             },
-            onTrafficUpdate = { tx, rx ->
-                VpnRuntimeState.updateTraffic(tx, rx)
-            },
         )
         activeSession = session
         sessionJob = serviceScope.launch {
-            session.startBlocking(this)
+            session.startBlocking()
+            if (activeSession === session) {
+                activeSession = null
+            }
         }
     }
 
-    private fun startUptimeTimer() {
-        timerJob?.cancel()
-        timerJob = serviceScope.launch {
+    private fun startStatsPolling() {
+        statsJob?.cancel()
+        statsJob = serviceScope.launch {
             while (true) {
                 delay(1_000L)
                 VpnRuntimeState.tickConnectedSecond()
+                val current = activeSession
+                if (current != null) {
+                    val (tx, rx) = current.readTrafficBytes()
+                    VpnRuntimeState.updateTraffic(tx, rx)
+                }
             }
         }
     }
 
     private fun disconnectTunnel() {
         VpnRuntimeState.setStatus(status = VpnConnectionStatus.DISCONNECTING)
-        VpnRuntimeState.appendLog("Disconnecting OpenVPN tunnel…")
-        timerJob?.cancel()
-        activeSession?.stop()
+        VpnRuntimeState.appendLog("Disconnecting OpenVPN 3 tunnel…")
+        statsJob?.cancel()
+        val oldSession = activeSession
         activeSession = null
+        oldSession?.requestStop()
         sessionJob?.cancel()
         sessionJob = null
         VpnRuntimeState.setStatus(
@@ -249,7 +274,8 @@ class TvOpenVpnService : VpnService() {
     }
 
     override fun onDestroy() {
-        activeSession?.stop()
+        activeSession?.requestStop()
+        statsJob?.cancel()
         serviceScope.cancel()
         super.onDestroy()
     }
