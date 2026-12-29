@@ -8,7 +8,9 @@ import com.example.data.ServerSortMode
 import com.example.data.VpnGateRepository
 import com.example.data.VpnServer
 import com.example.vpn.TvOpenVpnService
+import com.example.vpn.VpnConnectCandidate
 import com.example.vpn.VpnConnectionStatus
+import com.example.vpn.VpnFailoverQueue
 import com.example.vpn.VpnRuntimeSnapshot
 import com.example.vpn.VpnRuntimeState
 import kotlinx.coroutines.Job
@@ -195,25 +197,47 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
 
     fun connectSelectedServer() {
         val server = _uiState.value.selectedServer ?: return
-        repository.saveLastSelectedServerId(server.id)
-        TvOpenVpnService.startConnect(
-            context = getApplication(),
-            serverId = server.id,
-            serverName = server.hostName,
-            countryShort = server.countryShort,
-            ovpnBase64 = server.ovpnBase64,
-        )
+        connectToServer(server)
     }
 
     fun connectToServer(server: VpnServer) {
         selectServer(server)
+        val candidates = buildFailoverCandidates(server)
         TvOpenVpnService.startConnect(
             context = getApplication(),
             serverId = server.id,
             serverName = server.hostName,
             countryShort = server.countryShort,
             ovpnBase64 = server.ovpnBase64,
+            failoverCandidates = candidates,
         )
+    }
+
+    private fun buildFailoverCandidates(primary: VpnServer): List<VpnConnectCandidate> {
+        val state = _uiState.value
+        val sameCountry = state.servers.filter {
+            it.id != primary.id &&
+                it.countryShort.equals(primary.countryShort, ignoreCase = true) &&
+                !it.isMeasuredUnreachable
+        }
+        val rankedBackups = sameCountry
+            .sortedWith(
+                compareBy<VpnServer> { VpnFailoverQueue.isRecentlyFailed(it.id) }
+                    .thenByDescending { it.protocolLabel.equals("TCP", ignoreCase = true) }
+                    .thenByDescending { it.measuredLatencyMs != null && it.measuredLatencyMs > 0 }
+                    .thenBy { it.effectivePingMs }
+                    .thenByDescending { it.score }
+            )
+            .take(5)
+
+        return (listOf(primary) + rankedBackups).map {
+            VpnConnectCandidate(
+                serverId = it.id,
+                serverName = it.hostName,
+                countryShort = it.countryShort,
+                ovpnBase64 = it.ovpnBase64,
+            )
+        }
     }
 
     fun disconnect() {
@@ -257,8 +281,9 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         return when (sortMode) {
             ServerSortMode.LATENCY -> filtered.sortedWith(
                 compareBy<VpnServer> { it.isMeasuredUnreachable }
+                    .thenByDescending { it.measuredLatencyMs != null && it.measuredLatencyMs > 0 }
                     .thenBy { it.effectivePingMs }
-                    .thenByDescending { it.speedMbps }
+                    .thenByDescending { it.score }
             )
             ServerSortMode.SPEED -> filtered.sortedByDescending { it.speedMbps }
             ServerSortMode.SCORE -> filtered.sortedByDescending { it.score }

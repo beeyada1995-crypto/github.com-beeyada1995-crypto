@@ -107,27 +107,28 @@ class VpnGateRepository(context: Context) {
                 )
             )
             // Keep memory footprint lean on 2GB RAM TV boxes
-            if (results.size >= 80) break
+            if (results.size >= 100) break
         }
         return results
     }
 
     /**
-     * Performs bounded-concurrency TCP connect latency probes to measure real RTT
-     * from this Android TV box to each server's OpenVPN port.
+     * Performs bounded-concurrency TCP connect latency probes on TCP relays
+     * to measure real RTT without falsely flagging UDP relays as unreachable.
      */
     suspend fun measureLatencies(
         servers: List<VpnServer>,
         onBatchUpdate: (Map<String, Int>) -> Unit,
     ) = withContext(Dispatchers.IO) {
-        val semaphore = Semaphore(6)
-        val targets = servers.take(40)
+        val semaphore = Semaphore(8)
+        val targets = servers.filter { it.protocolLabel.equals("TCP", ignoreCase = true) }.take(60)
+        if (targets.isEmpty()) return@withContext
         val results = mutableMapOf<String, Int>()
         coroutineScope {
             targets.map { server ->
                 async {
                     semaphore.withPermit {
-                        val rtt = probeTcpRtt(server.ip, server.port, timeoutMs = 1_800)
+                        val rtt = probeTcpRtt(server.ip, server.port, timeoutMs = 1_500)
                         synchronized(results) {
                             results[server.id] = rtt
                             if (results.size % 4 == 0 || results.size == targets.size) {

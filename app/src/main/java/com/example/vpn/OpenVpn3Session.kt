@@ -17,8 +17,6 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Loads the bundled arm64-v8a OpenVPN 3 native engine (libovpn3.so) BEFORE any
  * SWIG wrapper subclass constructor (ClientAPI_OpenVPNClient) runs.
- * Keeping this in a separate object guarantees class initialization of
- * OpenVpn3Session can never throw an uncaught UnsatisfiedLinkError.
  */
 object OpenVpn3NativeLoader {
     @Volatile
@@ -49,8 +47,8 @@ object OpenVpn3NativeLoader {
  * Precondition: Call [OpenVpn3NativeLoader.load] successfully BEFORE constructing
  * this class, because the superclass JNI constructor executes immediately.
  *
- * Every SWIG director callback catches Throwable so no Kotlin/Java exception
- * can escape across JNI into C++ (which would SIGABRT the process).
+ * Configured with OpenSSL 3 legacy & non-preferred data-channel cipher support
+ * required by VPNGate / SoftEther relays (AES-128-CBC, SHA1, 1024-bit RSA, TLS 1.0+).
  */
 class OpenVpn3Session(
     private val vpnService: VpnService,
@@ -71,72 +69,84 @@ class OpenVpn3Session(
     private val isStopped = AtomicBoolean(false)
     private val errorReported = AtomicBoolean(false)
     private val sessionActive = AtomicBoolean(false)
+    private val isDeleted = AtomicBoolean(false)
 
     fun startBlocking() {
         sessionActive.set(true)
         try {
+            if (isStopped.get()) return
             onStatusChange(VpnConnectionStatus.CONNECTING, null)
-            onLog("Initializing OpenVPN 3 native engine (libovpn3.so)…")
+            safeLog("Initializing OpenVPN 3 native engine (libovpn3.so)…")
 
             val normalizedConfig = normalizeForVpnGate(rawOvpnConfig)
             val config = ClientAPI_Config().apply {
                 content = normalizedConfig
                 tlsVersionMinOverride = "tls_1_0"
                 tlsCertProfileOverride = "legacy"
+                enableLegacyAlgorithms = true
+                enableNonPreferredDCAlgorithms = true
+                dco = false
+                retryOnAuthFailed = false
                 googleDnsFallback = true
-                connTimeout = 15
+                connTimeout = 10
                 compressionMode = "asym"
-                guiVersion = "TVShieldVPN_1.1.1"
+                guiVersion = "TVShieldVPN_1.1.2"
                 info = true
             }
 
             val eval = eval_config(config)
             if (eval.error) {
                 val msg = eval.message.ifBlank { "Invalid OpenVPN profile" }
-                onLog("Config error: $msg")
-                errorReported.set(true)
-                onStatusChange(VpnConnectionStatus.ERROR, msg)
+                safeLog("Config error: $msg")
+                reportError(msg)
                 return
             }
 
-            val creds = ClientAPI_ProvideCreds().apply {
-                this.username = this@OpenVpn3Session.username
-                this.password = this@OpenVpn3Session.password
-            }
-            val credsStatus = provide_creds(creds)
-            if (credsStatus.error) {
-                val msg = credsStatus.message.ifBlank { "Failed to set OpenVPN credentials" }
-                onLog("Credential error: $msg")
-                errorReported.set(true)
-                onStatusChange(VpnConnectionStatus.ERROR, msg)
-                return
+            safeLog("Profile parsed (autologin=${eval.autologin}, proto=${eval.remoteProto}, remote=${eval.remoteHost}:${eval.remotePort})")
+
+            if (!eval.autologin) {
+                val creds = ClientAPI_ProvideCreds().apply {
+                    this.username = this@OpenVpn3Session.username
+                    this.password = this@OpenVpn3Session.password
+                }
+                val credsStatus = provide_creds(creds)
+                if (credsStatus.error) {
+                    val msg = credsStatus.message.ifBlank { "Failed to set OpenVPN credentials" }
+                    safeLog("Credential error: $msg")
+                    reportError(msg)
+                    return
+                }
             }
 
-            onLog("Connecting to $serverLabel via OpenVPN 3 core…")
+            if (isStopped.get()) return
+            safeLog("Connecting to $serverLabel via OpenVPN 3 core…")
             val result = connect()
             if (result.error && !isStopped.get() && !errorReported.get()) {
                 val msg = result.message.ifBlank { result.status.ifBlank { "OpenVPN connection failed" } }
-                onLog("Engine error: $msg")
-                errorReported.set(true)
-                onStatusChange(VpnConnectionStatus.ERROR, msg)
+                safeLog("Engine error: $msg")
+                reportError(msg)
             }
         } catch (t: Throwable) {
             if (!isStopped.get() && !errorReported.get()) {
                 val msg = "${t::class.simpleName}: ${t.message ?: "OpenVPN 3 error"}"
-                onLog("Engine failure: $msg")
-                errorReported.set(true)
-                onStatusChange(VpnConnectionStatus.ERROR, msg)
+                safeLog("Engine failure: $msg")
+                reportError(msg)
             }
         } finally {
             sessionActive.set(false)
             closeHeldFd()
+            synchronized(nativeLock) {
+                if (isDeleted.compareAndSet(false, true)) {
+                    runCatching { delete() }
+                }
+            }
         }
     }
 
     fun requestStop() {
         if (isStopped.compareAndSet(false, true)) {
             synchronized(nativeLock) {
-                if (sessionActive.get()) {
+                if (sessionActive.get() && !isDeleted.get()) {
                     runCatching { stop() }
                 }
             }
@@ -144,14 +154,24 @@ class OpenVpn3Session(
     }
 
     fun readTrafficBytes(): Pair<Long, Long> {
-        if (!sessionActive.get() || isStopped.get()) return 0L to 0L
+        if (!sessionActive.get() || isStopped.get() || isDeleted.get()) return 0L to 0L
         return synchronized(nativeLock) {
-            try {
-                val stats = transport_stats()
-                stats.bytesOut to stats.bytesIn
-            } catch (_: Throwable) {
+            if (!sessionActive.get() || isDeleted.get()) {
                 0L to 0L
+            } else {
+                try {
+                    val stats = transport_stats()
+                    stats.bytesOut to stats.bytesIn
+                } catch (_: Throwable) {
+                    0L to 0L
+                }
             }
+        }
+    }
+
+    private fun reportError(msg: String) {
+        if (errorReported.compareAndSet(false, true)) {
+            onStatusChange(VpnConnectionStatus.ERROR, msg)
         }
     }
 
@@ -328,6 +348,7 @@ class OpenVpn3Session(
 
     override fun tun_builder_establish(): Int {
         return try {
+            if (isStopped.get()) return -1
             val builder = activeBuilder ?: return -1
             if (dnsAddedCount == 0) {
                 runCatching { builder.addDnsServer("1.1.1.1") }
@@ -365,19 +386,25 @@ class OpenVpn3Session(
             val event = ev ?: return
             val name = event.name.orEmpty().uppercase()
             val info = event.info.orEmpty().trim()
+            if (isStopped.get()) return
+
             safeLog(if (info.isNotEmpty()) "[$name] $info" else "[$name]")
 
             when {
-                event.fatal || (event.error && name !in NON_FATAL_ERROR_EVENTS) -> {
-                    if (!isStopped.get()) {
-                        errorReported.set(true)
-                        val msg = info.ifBlank { name.ifBlank { "OpenVPN error" } }
-                        onStatusChange(VpnConnectionStatus.ERROR, msg)
-                    }
+                event.fatal || (event.error && name !in NON_FATAL_ERROR_EVENTS) || name == "AUTH_FAILED" -> {
+                    val msg = info.ifBlank { name.ifBlank { "OpenVPN error" } }
+                    reportError(msg)
+                    requestStop()
+                }
+                name == "CONNECTION_TIMEOUT" || name == "NETWORK_EOF_ERROR" -> {
+                    val msg = info.ifBlank { name }
+                    reportError(msg)
+                    requestStop()
                 }
                 name == "CONNECTED" -> {
                     val vpnIp = synchronized(nativeLock) {
-                        runCatching { connection_info().vpnIp4 }
+                        if (isDeleted.get()) null
+                        else runCatching { connection_info().vpnIp4 }
                             .getOrNull()
                             ?.takeIf { it.isNotBlank() }
                     } ?: currentTunnelIp
@@ -402,6 +429,7 @@ class OpenVpn3Session(
 
     override fun log(info: ClientAPI_LogInfo?) {
         try {
+            if (isStopped.get()) return
             val text = info?.text?.trim().orEmpty()
             if (text.isNotEmpty()) {
                 safeLog(text.take(180))
@@ -428,14 +456,37 @@ class OpenVpn3Session(
         }
     }
 
+    /**
+     * Normalizes VPNGate .ovpn configs for OpenVPN 3.12 / OpenSSL 3:
+     * removes directives that OpenVPN 3 ignores (data-ciphers, persist-key, etc.)
+     * and ensures AES-128-CBC fallback + SHA1 auth compatibility.
+     */
     private fun normalizeForVpnGate(raw: String): String {
-        val cleaned = raw.replace("\r\n", "\n").replace("\r", "\n").trim()
-        val sb = StringBuilder(cleaned)
-        // Ensure OpenVPN 3 allows older AES-CBC relays used heavily by VPNGate/SoftEther
-        if (!cleaned.contains("data-ciphers-fallback", ignoreCase = true)) {
+        val filteredLines = raw
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .lineSequence()
+            .filterNot { line ->
+                val t = line.trim().lowercase()
+                t.startsWith("data-ciphers ") ||
+                    t.startsWith("resolv-retry ") ||
+                    t == "persist-key" ||
+                    t == "persist-tun" ||
+                    t == "nobind"
+            }
+            .joinToString("\n")
+            .trim()
+
+        val sb = StringBuilder(filteredLines)
+        if (!filteredLines.contains("data-ciphers-fallback", ignoreCase = true)) {
             sb.append("\ndata-ciphers-fallback AES-128-CBC\n")
         }
-        if (!cleaned.contains("setenv CLIENT_CERT", ignoreCase = true) && !cleaned.contains("<cert>", ignoreCase = true)) {
+        if (!filteredLines.contains("auth ", ignoreCase = true)) {
+            sb.append("auth SHA1\n")
+        }
+        if (!filteredLines.contains("setenv CLIENT_CERT", ignoreCase = true) &&
+            !filteredLines.contains("<cert>", ignoreCase = true)
+        ) {
             sb.append("setenv CLIENT_CERT 0\n")
         }
         return sb.toString()

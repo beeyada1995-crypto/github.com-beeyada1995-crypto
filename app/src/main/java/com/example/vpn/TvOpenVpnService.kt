@@ -6,13 +6,13 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
-import android.content.SharedPreferences
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -24,10 +24,16 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.text.SimpleDateFormat
 import java.util.Base64
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 enum class VpnConnectionStatus {
     DISCONNECTED,
@@ -37,6 +43,57 @@ enum class VpnConnectionStatus {
     CONNECTED,
     DISCONNECTING,
     ERROR,
+}
+
+data class VpnConnectCandidate(
+    val serverId: String,
+    val serverName: String,
+    val countryShort: String,
+    val ovpnBase64: String,
+)
+
+/**
+ * In-memory failover queue so switching or auto-retrying relays never hits
+ * Android's Binder Intent size limit (~1MB). Also tracks recently failed
+ * relays so repeated Connect taps skip dead servers first.
+ */
+object VpnFailoverQueue {
+    private const val FAILED_COOLDOWN_MS = 3 * 60 * 1_000L
+
+    @Volatile
+    private var candidates: List<VpnConnectCandidate> = emptyList()
+    private val failedTimestamps = ConcurrentHashMap<String, Long>()
+
+    fun setCandidates(items: List<VpnConnectCandidate>) {
+        candidates = items.take(6)
+    }
+
+    fun consumeCandidatesOrFallback(primary: VpnConnectCandidate): List<VpnConnectCandidate> {
+        val current = candidates
+        candidates = emptyList()
+        return if (current.isNotEmpty() && current.first().serverId == primary.serverId) {
+            current
+        } else {
+            listOf(primary)
+        }
+    }
+
+    fun markFailed(serverId: String) {
+        failedTimestamps[serverId] = System.currentTimeMillis()
+    }
+
+    fun clearFailed(serverId: String) {
+        failedTimestamps.remove(serverId)
+    }
+
+    fun isRecentlyFailed(serverId: String): Boolean {
+        val ts = failedTimestamps[serverId] ?: return false
+        if (System.currentTimeMillis() - ts > FAILED_COOLDOWN_MS) {
+            failedTimestamps.remove(serverId)
+            return false
+        }
+        return true
+    }
 }
 
 data class VpnRuntimeSnapshot(
@@ -164,10 +221,16 @@ object VpnRuntimeState {
 class TvOpenVpnService : VpnService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var sessionJob: Job? = null
+    private val attemptSeq = AtomicLong(0L)
+    private val sessionMutex = Mutex()
+    private var orchestratorJob: Job? = null
     private var statsJob: Job? = null
+
     @Volatile
     private var activeSession: OpenVpn3Session? = null
+
+    @Volatile
+    private var activeSessionDone: CountDownLatch? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         VpnRuntimeState.initCrashPersistence(applicationContext)
@@ -179,165 +242,296 @@ class TvOpenVpnService : VpnService() {
                 return START_NOT_STICKY
             }
             ACTION_CONNECT -> {
-                val serverId = intent.getStringExtra(EXTRA_SERVER_ID).orEmpty()
-                val serverName = intent.getStringExtra(EXTRA_SERVER_NAME).orEmpty()
-                val countryShort = intent.getStringExtra(EXTRA_COUNTRY_SHORT).orEmpty()
-                val ovpnBase64 = intent.getStringExtra(EXTRA_OVPN_BASE64).orEmpty()
+                val primary = VpnConnectCandidate(
+                    serverId = intent.getStringExtra(EXTRA_SERVER_ID).orEmpty(),
+                    serverName = intent.getStringExtra(EXTRA_SERVER_NAME).orEmpty(),
+                    countryShort = intent.getStringExtra(EXTRA_COUNTRY_SHORT).orEmpty(),
+                    ovpnBase64 = intent.getStringExtra(EXTRA_OVPN_BASE64).orEmpty(),
+                )
+                val queue = VpnFailoverQueue.consumeCandidatesOrFallback(primary)
 
                 val fgOk = startForegroundCompat(
-                    buildNotification(getString(R.string.notification_title_connecting), serverName)
+                    buildNotification(getString(R.string.notification_title_connecting), primary.serverName)
                 )
                 if (!fgOk) {
                     VpnRuntimeState.setStatus(
                         status = VpnConnectionStatus.ERROR,
-                        serverId = serverId,
-                        serverName = serverName,
-                        countryShort = countryShort,
+                        serverId = primary.serverId,
+                        serverName = primary.serverName,
+                        countryShort = primary.countryShort,
                         errorMessage = "Could not start foreground VPN service",
                     )
                     stopSelf()
                     return START_NOT_STICKY
                 }
-                connectTunnel(serverId, serverName, countryShort, ovpnBase64)
+                connectQueue(queue)
             }
         }
         return START_NOT_STICKY
     }
 
-    private fun connectTunnel(
-        serverId: String,
-        serverName: String,
-        countryShort: String,
-        ovpnBase64: String,
-    ) {
-        activeSession?.requestStop()
+    /**
+     * Serializes all native OpenVPN 3 sessions behind [sessionMutex] and guards
+     * callbacks by [attemptSeq], preventing concurrent libovpn3.so access,
+     * use-after-free SIGSEGV crashes, and stale DISCONNECTED events when switching servers.
+     */
+    private fun connectQueue(queue: List<VpnConnectCandidate>) {
+        val myAttemptId = attemptSeq.incrementAndGet()
         statsJob?.cancel()
-        sessionJob?.cancel()
+        activeSession?.requestStop()
+        orchestratorJob?.cancel()
 
+        val first = queue.firstOrNull() ?: run {
+            stopSelfCleanly()
+            return
+        }
+        VpnRuntimeState.setStatus(
+            status = VpnConnectionStatus.PREPARING,
+            serverId = first.serverId,
+            serverName = first.serverName,
+            countryShort = first.countryShort,
+            tunnelIp = null,
+            errorMessage = null,
+        )
+
+        orchestratorJob = serviceScope.launch {
+            sessionMutex.withLock {
+                if (myAttemptId != attemptSeq.get()) return@withLock
+
+                // Wait for any previous native OpenVPN 3 thread to fully exit before starting a new one.
+                awaitActiveSessionExit()
+                if (myAttemptId != attemptSeq.get()) return@withLock
+
+                val loadResult = OpenVpn3NativeLoader.load()
+                if (loadResult.isFailure) {
+                    val err = loadResult.exceptionOrNull()
+                    val msg = "Native OpenVPN library failed to load: ${err?.message ?: err?.javaClass?.simpleName}"
+                    VpnRuntimeState.appendLog(msg)
+                    VpnRuntimeState.setStatus(status = VpnConnectionStatus.ERROR, errorMessage = msg)
+                    stopSelfCleanly()
+                    return@withLock
+                }
+
+                var lastError: String? = null
+                for ((index, candidate) in queue.withIndex()) {
+                    if (myAttemptId != attemptSeq.get()) return@withLock
+
+                    val outcome = runSingleCandidate(
+                        attemptId = myAttemptId,
+                        candidate = candidate,
+                        attemptIndex = index + 1,
+                        totalAttempts = queue.size,
+                    )
+
+                    if (myAttemptId != attemptSeq.get()) return@withLock
+
+                    if (outcome.connectedAtLeastOnce) {
+                        // Session connected and later ended normally (or user disconnected).
+                        if (outcome.errorMessage != null) {
+                            VpnRuntimeState.setStatus(
+                                status = VpnConnectionStatus.ERROR,
+                                errorMessage = outcome.errorMessage,
+                            )
+                        } else {
+                            VpnRuntimeState.setStatus(
+                                status = VpnConnectionStatus.DISCONNECTED,
+                                tunnelIp = null,
+                                errorMessage = null,
+                            )
+                        }
+                        stopSelfCleanly()
+                        return@withLock
+                    }
+
+                    lastError = outcome.errorMessage ?: "Connection failed"
+                    VpnFailoverQueue.markFailed(candidate.serverId)
+
+                    val hasNext = index < queue.lastIndex
+                    if (hasNext) {
+                        val next = queue[index + 1]
+                        VpnRuntimeState.appendLog(
+                            "Relay ${candidate.serverName} failed ($lastError) → trying ${next.serverName} (${index + 2}/${queue.size})…"
+                        )
+                        delay(350L)
+                    }
+                }
+
+                if (myAttemptId == attemptSeq.get()) {
+                    statsJob?.cancel()
+                    VpnRuntimeState.setStatus(
+                        status = VpnConnectionStatus.ERROR,
+                        errorMessage = lastError ?: "No reachable OpenVPN relay found",
+                    )
+                    stopSelfCleanly()
+                }
+            }
+        }
+    }
+
+    private data class CandidateOutcome(
+        val connectedAtLeastOnce: Boolean,
+        val errorMessage: String?,
+    )
+
+    private fun runSingleCandidate(
+        attemptId: Long,
+        candidate: VpnConnectCandidate,
+        attemptIndex: Int,
+        totalAttempts: Int,
+    ): CandidateOutcome {
         val rawConfig = try {
-            val cleaned = ovpnBase64.replace("\\s+".toRegex(), "")
+            val cleaned = candidate.ovpnBase64.replace("\\s+".toRegex(), "")
             String(Base64.getDecoder().decode(cleaned), Charsets.UTF_8)
         } catch (_: Exception) {
             null
         }
         val parsed = rawConfig?.let { OvpnParser.parse(it) }
         if (rawConfig.isNullOrBlank() || parsed == null) {
-            VpnRuntimeState.appendLog("Failed to parse .ovpn profile for $serverName")
-            VpnRuntimeState.setStatus(
-                status = VpnConnectionStatus.ERROR,
-                serverId = serverId,
-                serverName = serverName,
-                countryShort = countryShort,
-                errorMessage = "Invalid .ovpn configuration",
-            )
-            stopSelfCleanly()
-            return
+            VpnRuntimeState.appendLog("Invalid .ovpn profile for ${candidate.serverName}")
+            return CandidateOutcome(connectedAtLeastOnce = false, errorMessage = "Invalid .ovpn configuration")
         }
 
         VpnRuntimeState.setStatus(
             status = VpnConnectionStatus.PREPARING,
-            serverId = serverId,
-            serverName = serverName,
-            countryShort = countryShort,
+            serverId = candidate.serverId,
+            serverName = candidate.serverName,
+            countryShort = candidate.countryShort,
             protocol = "${parsed.protocol.name} ${parsed.remotePort} · ${parsed.cipher}",
             tunnelIp = null,
             errorMessage = null,
         )
-        VpnRuntimeState.appendLog("Starting OpenVPN 3 engine for $serverName (${parsed.protocol.name} ${parsed.remotePort})")
+        updateNotification(
+            getString(R.string.notification_title_connecting),
+            "${candidate.countryShort} · ${candidate.serverName} ($attemptIndex/$totalAttempts)",
+        )
+        VpnRuntimeState.appendLog(
+            "Starting OpenVPN 3 [$attemptIndex/$totalAttempts] for ${candidate.serverName} (${parsed.protocol.name} ${parsed.remotePort})"
+        )
 
-        sessionJob = serviceScope.launch {
-            val loadResult = OpenVpn3NativeLoader.load()
-            if (loadResult.isFailure) {
-                val err = loadResult.exceptionOrNull()
-                val msg = "Native OpenVPN library failed to load: ${err?.message ?: err?.javaClass?.simpleName}"
-                VpnRuntimeState.appendLog(msg)
-                VpnRuntimeState.setStatus(
-                    status = VpnConnectionStatus.ERROR,
-                    errorMessage = msg,
-                )
-                stopSelfCleanly()
-                return@launch
-            }
+        var everConnected = false
+        var candidateError: String? = null
 
-            val session = try {
-                OpenVpn3Session(
-                    vpnService = this@TvOpenVpnService,
-                    rawOvpnConfig = rawConfig,
-                    serverLabel = "$countryShort · $serverName",
-                    onLog = { VpnRuntimeState.appendLog(it) },
-                    onStatusChange = { status, info ->
-                        when (status) {
-                            VpnConnectionStatus.CONNECTED -> {
-                                VpnRuntimeState.setStatus(
-                                    status = VpnConnectionStatus.CONNECTED,
-                                    tunnelIp = info,
-                                    errorMessage = null,
-                                )
-                                updateNotification(
-                                    getString(R.string.notification_title_connected),
-                                    "$countryShort · $serverName (${info.orEmpty()})",
-                                )
-                                startStatsPolling()
-                            }
-                            VpnConnectionStatus.ERROR -> {
-                                statsJob?.cancel()
-                                VpnRuntimeState.setStatus(
-                                    status = VpnConnectionStatus.ERROR,
-                                    errorMessage = info,
-                                )
-                                stopSelfCleanly()
-                            }
-                            VpnConnectionStatus.DISCONNECTED -> {
-                                statsJob?.cancel()
-                                VpnRuntimeState.setStatus(
-                                    status = VpnConnectionStatus.DISCONNECTED,
-                                    tunnelIp = null,
-                                    errorMessage = null,
-                                )
-                                stopSelfCleanly()
-                            }
-                            else -> {
-                                VpnRuntimeState.setStatus(status = status)
-                                updateNotification(getString(R.string.notification_title_connecting), serverName)
-                            }
+        val session = try {
+            OpenVpn3Session(
+                vpnService = this@TvOpenVpnService,
+                rawOvpnConfig = rawConfig,
+                serverLabel = "${candidate.countryShort} · ${candidate.serverName}",
+                onLog = { msg ->
+                    if (attemptId == attemptSeq.get()) {
+                        VpnRuntimeState.appendLog(msg)
+                    }
+                },
+                onStatusChange = { status, info ->
+                    if (attemptId != attemptSeq.get()) return@OpenVpn3Session
+                    when (status) {
+                        VpnConnectionStatus.CONNECTED -> {
+                            everConnected = true
+                            VpnFailoverQueue.clearFailed(candidate.serverId)
+                            VpnRuntimeState.setStatus(
+                                status = VpnConnectionStatus.CONNECTED,
+                                serverId = candidate.serverId,
+                                serverName = candidate.serverName,
+                                countryShort = candidate.countryShort,
+                                protocol = "${parsed.protocol.name} ${parsed.remotePort} · ${parsed.cipher}",
+                                tunnelIp = info,
+                                errorMessage = null,
+                            )
+                            updateNotification(
+                                getString(R.string.notification_title_connected),
+                                "${candidate.countryShort} · ${candidate.serverName} (${info.orEmpty()})",
+                            )
+                            startStatsPolling(attemptId)
                         }
-                    },
-                )
-            } catch (t: Throwable) {
-                val msg = "Failed to initialize OpenVPN 3 session: ${t::class.simpleName}: ${t.message}"
-                VpnRuntimeState.appendLog(msg)
-                VpnRuntimeState.setStatus(
-                    status = VpnConnectionStatus.ERROR,
-                    errorMessage = msg,
-                )
-                stopSelfCleanly()
-                return@launch
-            }
+                        VpnConnectionStatus.ERROR -> {
+                            statsJob?.cancel()
+                            candidateError = info
+                        }
+                        VpnConnectionStatus.DISCONNECTED -> {
+                            statsJob?.cancel()
+                        }
+                        else -> {
+                            VpnRuntimeState.setStatus(
+                                status = status,
+                                serverId = candidate.serverId,
+                                serverName = candidate.serverName,
+                                countryShort = candidate.countryShort,
+                                protocol = "${parsed.protocol.name} ${parsed.remotePort} · ${parsed.cipher}",
+                            )
+                        }
+                    }
+                },
+            )
+        } catch (t: Throwable) {
+            val msg = "Init failed: ${t::class.simpleName}: ${t.message}"
+            VpnRuntimeState.appendLog(msg)
+            return CandidateOutcome(connectedAtLeastOnce = false, errorMessage = msg)
+        }
 
-            activeSession = session
-            try {
-                session.startBlocking()
-            } catch (t: Throwable) {
-                val msg = "OpenVPN 3 crashed: ${t::class.simpleName}: ${t.message}"
-                VpnRuntimeState.appendLog(msg)
-                VpnRuntimeState.setStatus(
-                    status = VpnConnectionStatus.ERROR,
-                    errorMessage = msg,
-                )
-                stopSelfCleanly()
-            } finally {
-                if (activeSession === session) {
-                    activeSession = null
+        val doneLatch = CountDownLatch(1)
+        activeSession = session
+        activeSessionDone = doneLatch
+
+        val worker = Thread(
+            {
+                try {
+                    session.startBlocking()
+                } catch (t: Throwable) {
+                    candidateError = "${t::class.simpleName}: ${t.message}"
+                    if (attemptId == attemptSeq.get()) {
+                        VpnRuntimeState.appendLog("OpenVPN 3 crashed: $candidateError")
+                    }
+                } finally {
+                    if (activeSession === session) {
+                        activeSession = null
+                    }
+                    doneLatch.countDown()
                 }
+            },
+            "ovpn3-session-$attemptId-$attemptIndex",
+        ).apply { isDaemon = true }
+
+        worker.start()
+
+        // Block inside the orchestrator until this candidate's native loop exits.
+        // If a new server is requested, attemptSeq increments and requestStop() unblocks it.
+        while (!doneLatch.await(300L, TimeUnit.MILLISECONDS)) {
+            if (attemptId != attemptSeq.get()) {
+                session.requestStop()
+                doneLatch.await(3_500L, TimeUnit.MILLISECONDS)
+                break
             }
         }
+
+        statsJob?.cancel()
+        if (activeSessionDone === doneLatch) {
+            activeSessionDone = null
+        }
+
+        return CandidateOutcome(
+            connectedAtLeastOnce = everConnected,
+            errorMessage = candidateError,
+        )
     }
 
-    private fun startStatsPolling() {
+    private fun awaitActiveSessionExit() {
+        val oldSession = activeSession
+        val oldLatch = activeSessionDone
+        if (oldSession != null) {
+            oldSession.requestStop()
+        }
+        if (oldLatch != null) {
+            runCatching { oldLatch.await(3_500L, TimeUnit.MILLISECONDS) }
+        }
+        activeSession = null
+        activeSessionDone = null
+    }
+
+    private fun startStatsPolling(attemptId: Long) {
         statsJob?.cancel()
         statsJob = serviceScope.launch {
-            while (true) {
+            while (attemptId == attemptSeq.get()) {
                 delay(1_000L)
+                if (attemptId != attemptSeq.get()) break
                 VpnRuntimeState.tickConnectedSecond()
                 val current = activeSession
                 if (current != null) {
@@ -349,21 +543,26 @@ class TvOpenVpnService : VpnService() {
     }
 
     private fun disconnectTunnel() {
+        attemptSeq.incrementAndGet()
         VpnRuntimeState.setStatus(status = VpnConnectionStatus.DISCONNECTING)
         VpnRuntimeState.appendLog("Disconnecting OpenVPN 3 tunnel…")
         statsJob?.cancel()
         val oldSession = activeSession
-        activeSession = null
         oldSession?.requestStop()
-        sessionJob?.cancel()
-        sessionJob = null
-        VpnRuntimeState.setStatus(
-            status = VpnConnectionStatus.DISCONNECTED,
-            tunnelIp = null,
-            errorMessage = null,
-        )
-        VpnRuntimeState.appendLog("Tunnel closed")
-        stopSelfCleanly()
+        orchestratorJob?.cancel()
+        orchestratorJob = null
+        serviceScope.launch {
+            sessionMutex.withLock {
+                awaitActiveSessionExit()
+            }
+            VpnRuntimeState.setStatus(
+                status = VpnConnectionStatus.DISCONNECTED,
+                tunnelIp = null,
+                errorMessage = null,
+            )
+            VpnRuntimeState.appendLog("Tunnel closed")
+            stopSelfCleanly()
+        }
     }
 
     private fun stopSelfCleanly() {
@@ -377,8 +576,10 @@ class TvOpenVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        attemptSeq.incrementAndGet()
         activeSession?.requestStop()
         statsJob?.cancel()
+        orchestratorJob?.cancel()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -469,7 +670,11 @@ class TvOpenVpnService : VpnService() {
             serverName: String,
             countryShort: String,
             ovpnBase64: String,
+            failoverCandidates: List<VpnConnectCandidate> = emptyList(),
         ) {
+            if (failoverCandidates.isNotEmpty()) {
+                VpnFailoverQueue.setCandidates(failoverCandidates)
+            }
             val intent = Intent(context, TvOpenVpnService::class.java).apply {
                 action = ACTION_CONNECT
                 putExtra(EXTRA_SERVER_ID, serverId)
