@@ -199,7 +199,7 @@ fun TvShieldApp(
                     )
                     Spacer(modifier = Modifier.width(12.dp))
                     Text(
-                        text = "arm64-v8a · API 34",
+                        text = "v1.0.2 · arm64-v8a · API 34",
                         style = MaterialTheme.typography.labelSmall,
                         color = TextMuted,
                         maxLines = 1,

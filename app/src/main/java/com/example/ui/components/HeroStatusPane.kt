@@ -458,7 +458,7 @@ private fun MetricTile(
             text = value,
             fontFamily = JetBrainsMonoFamily,
             fontWeight = FontWeight.Bold,
-            style = MaterialTheme.typography.bodyLarge,
+            style = MaterialTheme.typography.bodyMedium,
             color = TextPrimary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,

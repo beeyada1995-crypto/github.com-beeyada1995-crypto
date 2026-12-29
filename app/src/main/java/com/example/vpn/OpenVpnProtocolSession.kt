@@ -5,14 +5,17 @@ import android.os.ParcelFileDescriptor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
+import java.io.EOFException
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.security.SecureRandom
+import java.util.TreeMap
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLEngine
 import javax.net.ssl.SSLEngineResult
@@ -31,8 +34,9 @@ data class PushConfig(
 
 /**
  * Pure-Kotlin OpenVPN v2 protocol session supporting:
- * - Control channel hard reset (V2) & reliable ACK framing
- * - Non-blocking TLSv1.2 handshake via SSLEngine
+ * - Control channel hard reset (V2), ordered reassembly queue, and reliable ACK framing
+ * - Forced TLSv1.2 handshake via SSLEngine (required for OpenVPN KeyMethod2 / SoftEther VPNGate)
+ * - Persistent TLS receive buffer so trailing records after ServerFinished are never dropped
  * - Key Method 2 key exchange & PRF derivation
  * - PUSH_REQUEST / PUSH_REPLY configuration parsing
  * - Bidirectional P_DATA_V1/P_DATA_V2 TUN forwarding
@@ -54,7 +58,8 @@ class OpenVpnProtocolSession(
     private var txMsgId = 0
     private var expectedRxMsgId = 0
     private val pendingAcks = mutableListOf<Int>()
-    private val rxControlBuffer = ByteArrayOutputStream()
+    private val rxPacketQueue = TreeMap<Int, ByteArray>()
+    private var tlsRxNetBuf: ByteBuffer = ByteBuffer.allocate(32_768).apply { flip() }
 
     private var transport: OpenVpnTransport? = null
     private var tunInterface: ParcelFileDescriptor? = null
@@ -91,17 +96,21 @@ class OpenVpnProtocolSession(
             onStatusChange(VpnConnectionStatus.HANDSHAKING, null)
             onLog("Control channel established (SID ${localSessionId.toHex().take(8)})")
 
-            // Step 2: TLSv1.2 handshake inside P_CONTROL_V1
+            // Step 2: Force TLSv1.2 so OpenVPN/SoftEther uses classic KeyMethod2 (not TLS 1.3 EKM)
             val sslContext = OpenVpnTlsContext.create(profile)
             val sslEngine = sslContext.createSSLEngine(profile.remoteHost, profile.remotePort).apply {
                 useClientMode = true
-                val preferred = supportedProtocols.filter { it == "TLSv1.2" || it == "TLSv1.3" }
-                if (preferred.isNotEmpty()) {
-                    enabledProtocols = preferred.toTypedArray()
+                enabledProtocols = if (supportedProtocols.contains("TLSv1.2")) {
+                    arrayOf("TLSv1.2")
+                } else {
+                    supportedProtocols
                 }
             }
+            tlsRxNetBuf = ByteBuffer.allocate(sslEngine.session.packetBufferSize.coerceAtLeast(16_384) * 2)
+            tlsRxNetBuf.flip()
+
             performTlsHandshake(activeTransport, sslEngine)
-            onLog("TLS handshake complete (${sslEngine.session.cipherSuite})")
+            onLog("TLS handshake complete (${sslEngine.session.protocol} · ${sslEngine.session.cipherSuite})")
 
             // Step 3: Key Method 2 exchange
             val clientRandom1 = ByteArray(32).also { random.nextBytes(it) }
@@ -111,24 +120,40 @@ class OpenVpnProtocolSession(
 
             val km2Bytes = buildKeyMethod2Packet(preMaster, clientRandom1, clientRandom2, clientOptions)
             sendTlsAppData(activeTransport, sslEngine, km2Bytes)
-            val serverKm2 = readTlsAppData(activeTransport, sslEngine, timeoutMs = 12_000)
+            onLog("Sent KeyMethod2 (${km2Bytes.size} B), awaiting server reply…")
+
+            val serverKm2 = readTlsAppData(activeTransport, sslEngine, timeoutMs = 15_000)
                 ?: error("Timed out waiting for server KeyMethod2 response")
             val (serverRandom1, serverRandom2, serverOptions) = parseServerKeyMethod2(serverKm2)
-            onLog("KeyMethod2 exchanged (${serverOptions.take(64)})")
+            onLog("KeyMethod2 exchanged (${serverOptions.take(72)})")
 
             // Step 4: PUSH_REQUEST / PUSH_REPLY
             sendTlsAppData(activeTransport, sslEngine, "PUSH_REQUEST\u0000".toByteArray(Charsets.US_ASCII))
+            onLog("Sent PUSH_REQUEST, awaiting config…")
             var pushConfig: PushConfig? = null
-            val pushDeadline = System.currentTimeMillis() + 12_000
+            val pushDeadline = System.currentTimeMillis() + 15_000
+            var pushAttempt = 1
             while (running.get() && System.currentTimeMillis() < pushDeadline && pushConfig == null) {
-                val msg = readTlsAppData(activeTransport, sslEngine, timeoutMs = 4_000) ?: continue
-                val text = String(msg, Charsets.US_ASCII).trimEnd('\u0000')
-                if (text.startsWith("AUTH_FAILED")) {
-                    error("Server rejected credentials: $text")
+                val msg = readTlsAppData(activeTransport, sslEngine, timeoutMs = 4_000)
+                if (msg == null) {
+                    if (pushAttempt < 3) {
+                        pushAttempt++
+                        runCatching {
+                            sendTlsAppData(activeTransport, sslEngine, "PUSH_REQUEST\u0000".toByteArray(Charsets.US_ASCII))
+                        }
+                    }
+                    continue
                 }
-                if (text.contains("PUSH_REPLY")) {
-                    pushConfig = parsePushReply(text)
-                    onLog("PUSH_REPLY received -> IP ${pushConfig.localIp}, cipher ${pushConfig.cipher ?: profile.cipher}")
+                val segments = String(msg, Charsets.US_ASCII).split('\u0000').filter { it.isNotBlank() }
+                for (text in segments) {
+                    if (text.startsWith("AUTH_FAILED")) {
+                        error("Server rejected credentials: $text")
+                    }
+                    if (text.contains("PUSH_REPLY")) {
+                        pushConfig = parsePushReply(text)
+                        onLog("PUSH_REPLY received -> IP ${pushConfig.localIp}, cipher ${pushConfig.cipher ?: profile.cipher}")
+                        break
+                    }
                 }
             }
             val config = pushConfig ?: error("Did not receive PUSH_REPLY from relay")
@@ -185,7 +210,7 @@ class OpenVpnProtocolSession(
             keepaliveJob = scope.launch(Dispatchers.IO) {
                 val intervalMs = (config.pingIntervalSec.coerceIn(5, 30)) * 1000L
                 while (isActive && running.get()) {
-                    kotlinx.coroutines.delay(intervalMs)
+                    delay(intervalMs)
                     runCatching {
                         val pingPkt = crypto.encryptDataPacket(OpenVpnCrypto.PING_PAYLOAD)
                         activeTransport.sendPacket(pingPkt)
@@ -198,6 +223,8 @@ class OpenVpnProtocolSession(
                     activeTransport.receivePacket()
                 } catch (_: SocketTimeoutException) {
                     continue
+                } catch (_: EOFException) {
+                    error("Relay closed the TCP connection")
                 }
                 if (raw == null || raw.isEmpty()) continue
                 val opcode = (raw[0].toInt() and 0xFF) ushr 3
@@ -223,7 +250,11 @@ class OpenVpnProtocolSession(
             }
         } catch (e: Exception) {
             if (running.get()) {
-                val msg = e.message ?: e::class.simpleName ?: "Unknown OpenVPN error"
+                val msg = when {
+                    e is java.net.PortUnreachableException ->
+                        "UDP port unreachable (${profile.remotePort}). Try a TCP relay or another server."
+                    else -> e.message ?: e::class.simpleName ?: "Unknown OpenVPN error"
+                }
                 onLog("Engine error: $msg")
                 onStatusChange(VpnConnectionStatus.ERROR, msg)
             }
@@ -283,6 +314,8 @@ class OpenVpnProtocolSession(
                     transport.receivePacket()
                 } catch (_: SocketTimeoutException) {
                     continue
+                } catch (_: EOFException) {
+                    error("Relay closed connection during reset handshake")
                 } ?: continue
                 val opcode = (pkt[0].toInt() and 0xFF) ushr 3
                 if (opcode == OpenVpnOpcodes.P_CONTROL_HARD_RESET_SERVER_V2 ||
@@ -291,7 +324,7 @@ class OpenVpnProtocolSession(
                     val parsed = parseControlPacket(pkt) ?: continue
                     remoteSessionId = parsed.sessionId
                     expectedRxMsgId = (parsed.msgId ?: 0) + 1
-                    pendingAcks.add(parsed.msgId ?: 0)
+                    queueAck(parsed.msgId ?: 0)
                     flushAcks(transport)
                     return
                 }
@@ -303,17 +336,18 @@ class OpenVpnProtocolSession(
 
     private fun performTlsHandshake(transport: OpenVpnTransport, engine: SSLEngine) {
         engine.beginHandshake()
-        val appBufSize = engine.session.applicationBufferSize
-        val netBufSize = engine.session.packetBufferSize
+        val appBufSize = engine.session.applicationBufferSize.coerceAtLeast(16_384)
+        val netBufSize = engine.session.packetBufferSize.coerceAtLeast(16_384)
         val emptyBuf = ByteBuffer.allocate(0)
-        var rxNetBuf = ByteBuffer.allocate(netBufSize * 2)
-        rxNetBuf.flip()
 
         val deadline = System.currentTimeMillis() + 18_000
         while (running.get() && System.currentTimeMillis() < deadline) {
             when (engine.handshakeStatus) {
                 SSLEngineResult.HandshakeStatus.FINISHED,
-                SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING -> return
+                SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING -> {
+                    flushAcks(transport)
+                    return
+                }
 
                 SSLEngineResult.HandshakeStatus.NEED_TASK -> {
                     var task = engine.delegatedTask
@@ -336,11 +370,13 @@ class OpenVpnProtocolSession(
 
                 SSLEngineResult.HandshakeStatus.NEED_UNWRAP -> {
                     val outApp = ByteBuffer.allocate(appBufSize)
-                    val res = engine.unwrap(rxNetBuf, outApp)
+                    val res = engine.unwrap(tlsRxNetBuf, outApp)
+                    if (res.status == SSLEngineResult.Status.CLOSED) {
+                        error("Server closed TLS connection during handshake")
+                    }
                     if (res.status == SSLEngineResult.Status.BUFFER_UNDERFLOW) {
-                        val incoming = receiveNextControlPayload(transport, 3_000)
-                            ?: continue
-                        rxNetBuf = appendToBuffer(rxNetBuf, incoming)
+                        val incoming = receiveNextControlPayload(transport, 3_000) ?: continue
+                        tlsRxNetBuf = appendToBuffer(tlsRxNetBuf, incoming)
                     }
                 }
 
@@ -352,10 +388,13 @@ class OpenVpnProtocolSession(
 
     private fun sendTlsAppData(transport: OpenVpnTransport, engine: SSLEngine, plain: ByteArray) {
         val src = ByteBuffer.wrap(plain)
-        val outNet = ByteBuffer.allocate(engine.session.packetBufferSize + plain.size)
+        val outNet = ByteBuffer.allocate(engine.session.packetBufferSize + plain.size + 256)
         while (src.hasRemaining()) {
             outNet.clear()
-            engine.wrap(src, outNet)
+            val res = engine.wrap(src, outNet)
+            if (res.status == SSLEngineResult.Status.CLOSED) {
+                error("TLS engine closed while sending control data")
+            }
             outNet.flip()
             if (outNet.hasRemaining()) {
                 val data = ByteArray(outNet.remaining())
@@ -367,23 +406,47 @@ class OpenVpnProtocolSession(
 
     private fun readTlsAppData(transport: OpenVpnTransport, engine: SSLEngine, timeoutMs: Long): ByteArray? {
         val deadline = System.currentTimeMillis() + timeoutMs
-        val appBuf = ByteBuffer.allocate(engine.session.applicationBufferSize * 2)
-        var netBuf = ByteBuffer.allocate(engine.session.packetBufferSize * 2)
-        netBuf.flip()
+        val appBuf = ByteBuffer.allocate(engine.session.applicationBufferSize.coerceAtLeast(16_384) * 2)
+        val emptyBuf = ByteBuffer.allocate(0)
+        val netOutBuf = ByteBuffer.allocate(engine.session.packetBufferSize.coerceAtLeast(16_384))
 
         while (running.get() && System.currentTimeMillis() < deadline) {
-            if (netBuf.hasRemaining()) {
+            // Drain any already-buffered TLS records BEFORE waiting on the socket
+            while (tlsRxNetBuf.hasRemaining()) {
                 appBuf.clear()
-                val res = engine.unwrap(netBuf, appBuf)
+                val res = engine.unwrap(tlsRxNetBuf, appBuf)
+                if (res.handshakeStatus == SSLEngineResult.HandshakeStatus.NEED_TASK) {
+                    var task = engine.delegatedTask
+                    while (task != null) {
+                        task.run()
+                        task = engine.delegatedTask
+                    }
+                } else if (res.handshakeStatus == SSLEngineResult.HandshakeStatus.NEED_WRAP) {
+                    netOutBuf.clear()
+                    val wrapRes = engine.wrap(emptyBuf, netOutBuf)
+                    if (wrapRes.bytesProduced() > 0) {
+                        netOutBuf.flip()
+                        val data = ByteArray(netOutBuf.remaining())
+                        netOutBuf.get(data)
+                        sendControlPayload(transport, data)
+                    }
+                }
                 if (res.bytesProduced() > 0) {
                     appBuf.flip()
                     val out = ByteArray(appBuf.remaining())
                     appBuf.get(out)
                     return out
                 }
+                if (res.status == SSLEngineResult.Status.CLOSED) {
+                    error("Server closed TLS channel")
+                }
+                if (res.status == SSLEngineResult.Status.BUFFER_UNDERFLOW) {
+                    break
+                }
             }
+
             val chunk = receiveNextControlPayload(transport, 2_000) ?: continue
-            netBuf = appendToBuffer(netBuf, chunk)
+            tlsRxNetBuf = appendToBuffer(tlsRxNetBuf, chunk)
         }
         return null
     }
@@ -409,11 +472,7 @@ class OpenVpnProtocolSession(
         while (offset < payload.size) {
             val end = (offset + maxChunk).coerceAtMost(payload.size)
             val chunk = payload.copyOfRange(offset, end)
-            val acks = synchronized(pendingAcks) {
-                val copy = pendingAcks.toList()
-                pendingAcks.clear()
-                copy
-            }
+            val acks = takePendingAcks(maxCount = 4)
             val pkt = buildControlPacket(
                 opcode = OpenVpnOpcodes.P_CONTROL_V1,
                 acks = acks,
@@ -423,15 +482,21 @@ class OpenVpnProtocolSession(
             transport.sendPacket(pkt)
             offset = end
         }
+        flushAcks(transport)
     }
 
     private fun receiveNextControlPayload(transport: OpenVpnTransport, timeoutMs: Long): ByteArray? {
+        // First emit any queued in-order packet already received
+        popOrderedPayload()?.let { return it }
+
         val deadline = System.currentTimeMillis() + timeoutMs
         while (running.get() && System.currentTimeMillis() < deadline) {
             val pkt = try {
                 transport.receivePacket()
             } catch (_: SocketTimeoutException) {
                 return null
+            } catch (_: EOFException) {
+                error("Relay closed TCP connection during control exchange")
             } ?: return null
             val payload = handleControlPacket(transport, pkt)
             if (payload != null && payload.isNotEmpty()) return payload
@@ -443,50 +508,72 @@ class OpenVpnProtocolSession(
         if (pkt.isEmpty()) return null
         val opcode = (pkt[0].toInt() and 0xFF) ushr 3
         if (opcode == OpenVpnOpcodes.P_ACK_V1) return null
-        if (opcode != OpenVpnOpcodes.P_CONTROL_V1 &&
-            opcode != OpenVpnOpcodes.P_CONTROL_HARD_RESET_SERVER_V2
+        if (opcode == OpenVpnOpcodes.P_CONTROL_HARD_RESET_SERVER_V2 ||
+            opcode == OpenVpnOpcodes.P_CONTROL_HARD_RESET_SERVER_V1
         ) {
+            val parsed = parseControlPacket(pkt) ?: return null
+            parsed.msgId?.let { queueAck(it) }
+            flushAcks(transport)
             return null
         }
+        if (opcode != OpenVpnOpcodes.P_CONTROL_V1) return null
 
         val parsed = parseControlPacket(pkt) ?: return null
-        val msgId = parsed.msgId
-        if (msgId != null) {
-            synchronized(pendingAcks) {
-                if (!pendingAcks.contains(msgId)) pendingAcks.add(msgId)
-            }
-            flushAcks(transport)
-            if (msgId >= expectedRxMsgId) {
-                expectedRxMsgId = msgId + 1
-                rxControlBuffer.write(parsed.payload)
-                val out = rxControlBuffer.toByteArray()
-                rxControlBuffer.reset()
-                return out
-            }
+        val msgId = parsed.msgId ?: return null
+        // Always ACK every received message ID (even duplicates)
+        queueAck(msgId)
+        flushAcks(transport)
+
+        if (msgId >= expectedRxMsgId && !rxPacketQueue.containsKey(msgId)) {
+            rxPacketQueue[msgId] = parsed.payload
         }
-        return null
+        return popOrderedPayload()
+    }
+
+    private fun popOrderedPayload(): ByteArray? {
+        val out = ByteArrayOutputStream()
+        while (rxPacketQueue.containsKey(expectedRxMsgId)) {
+            val chunk = rxPacketQueue.remove(expectedRxMsgId) ?: break
+            expectedRxMsgId++
+            out.write(chunk)
+        }
+        return out.toByteArray().takeIf { it.isNotEmpty() }
+    }
+
+    private fun queueAck(msgId: Int) {
+        synchronized(pendingAcks) {
+            if (!pendingAcks.contains(msgId)) pendingAcks.add(msgId)
+        }
+    }
+
+    private fun takePendingAcks(maxCount: Int): List<Int> {
+        synchronized(pendingAcks) {
+            if (pendingAcks.isEmpty()) return emptyList()
+            val count = pendingAcks.size.coerceAtMost(maxCount)
+            val slice = pendingAcks.subList(0, count).toList()
+            pendingAcks.subList(0, count).clear()
+            return slice
+        }
     }
 
     private fun flushAcks(transport: OpenVpnTransport) {
         val rSid = remoteSessionId ?: return
-        val acks = synchronized(pendingAcks) {
-            if (pendingAcks.isEmpty()) return
-            val copy = pendingAcks.toList()
-            pendingAcks.clear()
-            copy
+        while (true) {
+            val acks = takePendingAcks(maxCount = 4)
+            if (acks.isEmpty()) return
+            val buf = ByteArrayOutputStream()
+            buf.write((OpenVpnOpcodes.P_ACK_V1 shl 3) and 0xFF)
+            buf.write(localSessionId)
+            buf.write(acks.size)
+            val idBuf = ByteBuffer.allocate(4)
+            acks.forEach { id ->
+                idBuf.clear()
+                idBuf.putInt(id)
+                buf.write(idBuf.array())
+            }
+            buf.write(rSid)
+            runCatching { transport.sendPacket(buf.toByteArray()) }
         }
-        val buf = ByteArrayOutputStream()
-        buf.write((OpenVpnOpcodes.P_ACK_V1 shl 3) and 0xFF)
-        buf.write(localSessionId)
-        buf.write(acks.size.coerceAtMost(255))
-        val idBuf = ByteBuffer.allocate(4)
-        acks.take(255).forEach { id ->
-            idBuf.clear()
-            idBuf.putInt(id)
-            buf.write(idBuf.array())
-        }
-        buf.write(rSid)
-        runCatching { transport.sendPacket(buf.toByteArray()) }
     }
 
     private fun buildControlPacket(
@@ -498,15 +585,14 @@ class OpenVpnProtocolSession(
         val buf = ByteArrayOutputStream()
         buf.write((opcode shl 3) and 0xFF)
         buf.write(localSessionId)
-        val trimmedAcks = acks.take(4)
-        buf.write(trimmedAcks.size)
+        buf.write(acks.size)
         val intBuf = ByteBuffer.allocate(4)
-        trimmedAcks.forEach { id ->
+        acks.forEach { id ->
             intBuf.clear()
             intBuf.putInt(id)
             buf.write(intBuf.array())
         }
-        if (trimmedAcks.isNotEmpty() && remoteSessionId != null) {
+        if (acks.isNotEmpty() && remoteSessionId != null) {
             buf.write(remoteSessionId!!)
         }
         intBuf.clear()
@@ -548,7 +634,13 @@ class OpenVpnProtocolSession(
     private fun buildClientOptions(): String {
         val protoStr = if (profile.protocol == VpnProtocol.TCP) "TCPv4_CLIENT" else "UDPv4"
         val keySize = if (profile.cipher.uppercase().contains("256")) 256 else 128
-        return "V4,dev-type tun,link-mtu 1559,tun-mtu 1500,proto $protoStr,cipher ${profile.cipher},auth ${profile.auth},keysize $keySize,key-method 2,tls-client"
+        val linkOverhead = when {
+            profile.isGcm -> if (profile.protocol == VpnProtocol.TCP) 51 else 49
+            profile.auth.uppercase().contains("256") -> if (profile.protocol == VpnProtocol.TCP) 71 else 69
+            else -> if (profile.protocol == VpnProtocol.TCP) 59 else 57
+        }
+        val linkMtu = 1500 + linkOverhead
+        return "V4,dev-type tun,link-mtu $linkMtu,tun-mtu 1500,proto $protoStr,cipher ${profile.cipher},auth ${profile.auth},keysize $keySize,key-method 2,tls-client"
     }
 
     private fun buildKeyMethod2Packet(
